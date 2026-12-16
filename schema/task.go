@@ -50,6 +50,11 @@ type Signature struct {
 	IgnoreWhenTaskNotRegistered bool
 	CreatedAt                   *time.Time
 	ETA                         *time.Time
+	// Headers are custom string headers carried with the message both ways,
+	// for example the W3C traceparent of the publishing request. They are
+	// written as AMQP headers (never over paota's own keys, see
+	// IsReservedHeader) and filled back in on the consumer side.
+	Headers map[string]string `json:"Headers,omitempty"`
 }
 
 // State represents an actual return value of a processed task

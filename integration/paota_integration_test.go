@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
@@ -271,4 +272,66 @@ func TestUnregisteredTaskIsParkedNotDropped(t *testing.T) {
 	}, "the unregistered task was dropped instead of being parked on the failed queue")
 
 	assert.Equal(t, 0, rec.distinct(), "the unknown task must not have been executed")
+}
+
+// TestCustomHeadersRoundTrip checks that Signature.Headers (such as a W3C
+// traceparent) reach the consumer through a real broker, for both wire
+// formats: RawArgs with metadata in AMQP headers, and the full Signature as
+// the body. Reserved keys never come through as custom headers.
+func TestCustomHeadersRoundTrip(t *testing.T) {
+	requireBroker(t)
+	topo := newTopology(t)
+	t.Cleanup(func() { topo.cleanup(t) })
+
+	const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	var mu sync.Mutex
+	got := map[string]map[string]string{}
+
+	pool, err := workerpool.NewWorkerPoolWithConfig(struct{}{}, 2, "integration", topo.config(2))
+	require.NoError(t, err)
+	require.NoError(t, pool.RegisterTasks(map[string]interface{}{
+		taskName: func(sig *schema.Signature) error {
+			mu.Lock()
+			got[sig.UUID] = sig.Headers
+			mu.Unlock()
+			return nil
+		},
+	}))
+	done := make(chan error, 1)
+	go func() { done <- pool.Start() }()
+	defer func() {
+		pool.Stop()
+		select {
+		case <-done:
+		case <-time.After(60 * time.Second):
+			t.Error("worker pool did not shut down")
+		}
+	}()
+
+	headers := map[string]string{"traceparent": tp, "task_name": "spoofed"}
+
+	raw := newSignature(1, "raw")
+	raw.UUID = "raw"
+	raw.Headers = headers
+	_, err = pool.SendTaskWithContext(context.Background(), raw)
+	require.NoError(t, err)
+
+	body, _ := json.Marshal(payload{Index: 2, Batch: "body"})
+	full := &schema.Signature{UUID: "body", Name: taskName, RetryCount: 3, Headers: headers,
+		Args: []schema.Arg{{Type: "string", Value: string(body)}}}
+	_, err = pool.SendTaskWithContext(context.Background(), full)
+	require.NoError(t, err)
+
+	eventually(t, 30*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 2
+	}, "only %d/2 messages processed", len(got))
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, id := range []string{"raw", "body"} {
+		require.Equalf(t, map[string]string{"traceparent": tp}, got[id],
+			"%s: custom header lost, or a reserved key leaked into Headers", id)
+	}
 }

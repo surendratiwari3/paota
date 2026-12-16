@@ -167,6 +167,19 @@ func (r *DefaultTaskRegistrar) amqpMsgProcessor(job interface{}) error {
 			_ = amqpJob.Nack(false, false)
 			return err
 		}
+		// Custom AMQP headers set by a producer that did not put them in the
+		// body; the body's own Headers win. Reserved keys are never custom.
+		if signature != nil {
+			signature.Headers = schema.CleanHeaders(signature.Headers)
+			for k, v := range schema.CustomHeaders(amqpJob.Headers) {
+				if signature.Headers == nil {
+					signature.Headers = make(map[string]string)
+				}
+				if _, ok := signature.Headers[k]; !ok {
+					signature.Headers[k] = v
+				}
+			}
+		}
 	}
 
 	if signature == nil || signature.Name == "" {
@@ -433,6 +446,7 @@ func (r *DefaultTaskRegistrar) SignatureFromAmqpHeadersAndBody(headers amqp.Tabl
 		RetriesDone:                 utils.GetInt(headers["retries_done"]),
 		TaskTimeOut:                 utils.GetInt(headers["timeout"]),
 		IgnoreWhenTaskNotRegistered: utils.GetBool(headers["ignore_if_unregistered"]),
+		Headers:                     schema.CustomHeaders(headers),
 	}
 
 	if createdAtUnix, ok := utils.GetInt64Ok(headers["created_at"]); ok {
