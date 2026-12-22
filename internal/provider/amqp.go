@@ -39,13 +39,13 @@ type AmqpProviderInterface interface {
 	CreateConnectionPool() error
 	CreateConsumer(channel *amqp.Channel, queueName, consumerTag string) (<-chan amqp.Delivery, error)
 	DeclareQueue(channel *amqp.Channel, queueName string, declareQueueArgs amqp.Table) error
-	DeclareExchange(channel *amqp.Channel, exchangeName string, exchangeType string) error
+	DeclareExchange(channel *amqp.Channel, exchangeName, exchangeType string) error
 	GetConnectionFromPool() (interface{}, error)
 	// GetConsumerConnection dials a connection used by one consumer only.
 	// RabbitMQ blocks publishing connections under flow control; a consumer
 	// sharing one could then no longer ack, and the queue could not drain.
 	GetConsumerConnection() (*amqp.Connection, error)
-	QueueExchangeBind(channel *amqp.Channel, queueName string, routingKey string, exchangeName string) error
+	QueueExchangeBind(channel *amqp.Channel, queueName, routingKey, exchangeName string) error
 	ReleaseConnectionToPool(interface{}) error
 	SetChannelQoS(channel *amqp.Channel, prefetchCount int) error
 }
@@ -140,7 +140,7 @@ func (ap *amqpProvider) CreateConsumer(channel *amqp.Channel, queueName, consume
 	)
 }
 
-func (ap *amqpProvider) DeclareExchange(channel *amqp.Channel, exchangeName string, exchangeType string) error {
+func (ap *amqpProvider) DeclareExchange(channel *amqp.Channel, exchangeName, exchangeType string) error {
 	return channel.ExchangeDeclare(
 		exchangeName, // exchange name
 		exchangeType, // exchange type
@@ -164,7 +164,7 @@ func (ap *amqpProvider) DeclareQueue(channel *amqp.Channel, queueName string, de
 	return err
 }
 
-func (ap *amqpProvider) QueueExchangeBind(channel *amqp.Channel, queueName string, routingKey string, exchangeName string) error {
+func (ap *amqpProvider) QueueExchangeBind(channel *amqp.Channel, queueName, routingKey, exchangeName string) error {
 	// Bind the queue to the exchange
 	return channel.QueueBind(
 		queueName,    // queue name

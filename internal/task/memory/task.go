@@ -162,45 +162,9 @@ func (r *DefaultTaskRegistrar) amqpMsgProcessor(job interface{}) error {
 		return errors.ErrUnsupported
 	}
 
-	if len(amqpJob.Body) == 0 {
-		logger.ApplicationLogger.Error("empty message, return")
-		_ = amqpJob.Nack(false, false)
-		return appError.ErrEmptyMessage
-	}
-
-	var signature *schema.Signature
-	var err error
-
-	// Detect new-style message: metadata in headers
-	if _, ok := amqpJob.Headers["task_name"]; ok {
-		// Rebuild Signature from headers + RawArgs
-		signature, err = r.SignatureFromAmqpHeadersAndBody(amqpJob.Headers, amqpJob.Body)
-		if err != nil {
-			logger.ApplicationLogger.Error("failed to build signature from headers and body", err)
-			_ = amqpJob.Nack(false, false)
-			return err
-		}
-	} else {
-		// Fallback: full Signature in body
-		signature, err = schema.BytesToSignature(amqpJob.Body)
-		if err != nil {
-			logger.ApplicationLogger.Error("decode error in message, return")
-			_ = amqpJob.Nack(false, false)
-			return err
-		}
-		// Custom AMQP headers set by a producer that did not put them in the
-		// body; the body's own Headers win. Reserved keys are never custom.
-		if signature != nil {
-			signature.Headers = schema.CleanHeaders(signature.Headers)
-			for k, v := range schema.CustomHeaders(amqpJob.Headers) {
-				if signature.Headers == nil {
-					signature.Headers = make(map[string]string)
-				}
-				if _, ok := signature.Headers[k]; !ok {
-					signature.Headers[k] = v
-				}
-			}
-		}
+	signature, err := r.decodeDelivery(amqpJob)
+	if err != nil {
+		return err
 	}
 
 	if signature == nil || signature.Name == "" {
@@ -210,6 +174,58 @@ func (r *DefaultTaskRegistrar) amqpMsgProcessor(job interface{}) error {
 	}
 
 	return r.amqpProcessSignature(amqpJob, signature)
+}
+
+// decodeDelivery rebuilds a Signature from an AMQP delivery. Header-mode
+// messages carry metadata in AMQP headers; otherwise the body is a full
+// Signature. Decode failures nack the message without requeue.
+func (r *DefaultTaskRegistrar) decodeDelivery(amqpJob amqp.Delivery) (*schema.Signature, error) {
+	if len(amqpJob.Body) == 0 {
+		logger.ApplicationLogger.Error("empty message, return")
+		_ = amqpJob.Nack(false, false)
+		return nil, appError.ErrEmptyMessage
+	}
+
+	if _, ok := amqpJob.Headers["task_name"]; ok {
+		signature, err := r.SignatureFromAmqpHeadersAndBody(amqpJob.Headers, amqpJob.Body)
+		if err != nil {
+			logger.ApplicationLogger.Error("failed to build signature from headers and body", err)
+			_ = amqpJob.Nack(false, false)
+			return nil, err
+		}
+		return signature, nil
+	}
+
+	signature, err := schema.BytesToSignature(amqpJob.Body)
+	if err != nil {
+		logger.ApplicationLogger.Error("decode error in message, return")
+		_ = amqpJob.Nack(false, false)
+		return nil, err
+	}
+	mergeCustomHeadersFromDelivery(signature, amqpJob.Headers)
+	return signature, nil
+}
+
+// mergeCustomHeadersFromDelivery copies custom AMQP headers onto a body-mode
+// Signature. Headers already present on the Signature win, and reserved keys
+// are never treated as custom.
+func mergeCustomHeadersFromDelivery(signature *schema.Signature, headers amqp.Table) {
+	if signature == nil {
+		return
+	}
+	signature.Headers = schema.CleanHeaders(signature.Headers)
+	custom := schema.CustomHeaders(headers)
+	if len(custom) == 0 {
+		return
+	}
+	if signature.Headers == nil {
+		signature.Headers = make(map[string]string, len(custom))
+	}
+	for k, v := range custom {
+		if _, exists := signature.Headers[k]; !exists {
+			signature.Headers[k] = v
+		}
+	}
 }
 
 func (r *DefaultTaskRegistrar) amqpProcessSignature(amqpJob amqp.Delivery, signature *schema.Signature) (err error) {

@@ -171,7 +171,7 @@ func (t *trackingAcknowledger) Ack(tag uint64, multiple bool) error {
 	return t.inner.Ack(tag, multiple)
 }
 
-func (t *trackingAcknowledger) Nack(tag uint64, multiple bool, requeue bool) error {
+func (t *trackingAcknowledger) Nack(tag uint64, multiple, requeue bool) error {
 	defer t.settled()
 	if t.inner == nil {
 		return amqp.ErrClosed
