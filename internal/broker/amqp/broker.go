@@ -265,11 +265,20 @@ func (b *AMQPBroker) prepareMessageBodyAndHeaders(signature *schema.Signature) (
 		body = signature.RawArgs
 		headers = buildHeadersFromSignature(signature)
 	} else {
-		body, err = json.Marshal(signature)
+		toSend := signature
+		if len(signature.Headers) > 0 {
+			clean := *signature
+			clean.Headers = schema.CleanHeaders(signature.Headers)
+			toSend = &clean
+		}
+		body, err = json.Marshal(toSend)
 		if err != nil {
 			return nil, nil, fmt.Errorf("JSON marshal error: %w", err)
 		}
 	}
+	// Custom headers go on the wire in both formats, so tools that read AMQP
+	// headers (and consumers of other libraries) see them too.
+	schema.MergeCustomHeaders(headers, signature.Headers)
 
 	return body, headers, nil
 }

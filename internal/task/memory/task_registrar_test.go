@@ -783,3 +783,41 @@ func TestConcurrentProcessing(t *testing.T) {
 		assert.Equal(t, int64(1), ack.acks.Load(), "message %d was not acked exactly once", i)
 	}
 }
+
+// --- custom headers -----------------------------------------------------------
+
+const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+func TestProcessorPassesCustomHeadersFromHeaderMode(t *testing.T) {
+	registrar, _ := newRegistrar(t, testConfig())
+	var got map[string]string
+	require.NoError(t, registrar.RegisterTasks(map[string]interface{}{
+		"sendEmail": func(s *schema.Signature) error { got = s.Headers; return nil },
+	}))
+	require.NoError(t, registrar.Processor(newDelivery(&fakeAcknowledger{},
+		amqp.Table{"task_name": "sendEmail", "traceparent": traceparent, "retry_count": 2}, []byte(`{"to":"x"}`))))
+	assert.Equal(t, map[string]string{"traceparent": traceparent}, got)
+}
+
+func TestProcessorPassesCustomHeadersFromBodyMode(t *testing.T) {
+	registrar, _ := newRegistrar(t, testConfig())
+	var got map[string]string
+	require.NoError(t, registrar.RegisterTasks(map[string]interface{}{
+		"sendEmail": func(s *schema.Signature) error { got = s.Headers; return nil },
+	}))
+	body, err := json.Marshal(&schema.Signature{Name: "sendEmail", Headers: map[string]string{"traceparent": traceparent, "uuid": "foreign"}})
+	require.NoError(t, err)
+	// The AMQP header copy must not override what the body carries; an extra
+	// header only on the wire is added.
+	require.NoError(t, registrar.Processor(newDelivery(&fakeAcknowledger{},
+		amqp.Table{"traceparent": "00-other-01", "baggage": "k=v"}, body)))
+	assert.Equal(t, map[string]string{"traceparent": traceparent, "baggage": "k=v"}, got)
+}
+
+func TestRetryKeepsCustomHeaders(t *testing.T) {
+	registrar, brk := newRegistrar(t, testConfig())
+	sig := &schema.Signature{Name: "sendEmail", RetryCount: 3, Headers: map[string]string{"traceparent": traceparent}}
+	require.NoError(t, registrar.retryTask(sig))
+	require.Equal(t, 1, brk.count())
+	assert.Equal(t, traceparent, brk.published[0].Headers["traceparent"])
+}
