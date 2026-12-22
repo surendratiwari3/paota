@@ -237,8 +237,7 @@ func TestFailedTaskIsRetriedThenParked(t *testing.T) {
 	_, err = pool.SendTaskWithContext(context.Background(), sig)
 	require.NoError(t, err)
 
-	// Attempt 1 plus two retries; the Fibonacci backoff makes this take a few
-	// seconds.
+	// Attempt 1 plus two retries; each retry waits 2 seconds in the delay queue.
 	eventually(t, 120*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()

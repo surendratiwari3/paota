@@ -183,6 +183,16 @@ func TestPublishDelayedMessageStillHasRoutingKey(t *testing.T) {
 	assert.NotEmpty(t, msg.Expiration, "a delayed message must carry a TTL")
 }
 
+func TestDelayBucketQueueMatchesRetryBackoff(t *testing.T) {
+	b, _ := testBroker(brokerConfig())
+
+	assert.Equal(t, "paota_task_delayed_queue.2000", b.delayBucketQueue(2000))
+	assert.Equal(t, "paota_task_delayed_queue.2000", b.delayBucketQueue(1980), "publish latency still belongs on the 2s queue")
+	assert.Equal(t, "", b.delayBucketQueue(60000), "a 60s ETA is not the retry interval")
+	assert.Equal(t, "", b.delayBucketQueue(1500), "a timeout-capped wait is not the retry interval")
+	assert.Equal(t, "", b.delayBucketQueue(5000), "a 5s ETA is not the retry interval")
+}
+
 func TestPublishSerialisesFullSignatureWhenNoRawArgs(t *testing.T) {
 	b, prov := testBroker(brokerConfig())
 
@@ -287,13 +297,17 @@ func TestGetTaskTTL(t *testing.T) {
 	assert.Greater(t, ttl, int64(0))
 	assert.LessOrEqual(t, ttl, int64(10_000))
 
-	// High priority tasks with a deadline jump the delay queue.
-	assert.Equal(t, int64(5), b.getTaskTTL(&schema.Signature{
+	// Priority and a start timeout must not collapse the delay to 5 ms:
+	// retries of a timed task would otherwise skip their backoff and the
+	// task would bounce between the delay queue and the worker.
+	highPriorityTTL := b.getTaskTTL(&schema.Signature{
 		ETA:         &future,
 		Priority:    5,
 		TaskTimeOut: 30,
 		CreatedAt:   &now,
-	}))
+	})
+	assert.Greater(t, highPriorityTTL, int64(5))
+	assert.LessOrEqual(t, highPriorityTTL, int64(10_000))
 }
 
 // --- lifecycle --------------------------------------------------------------
@@ -380,8 +394,38 @@ func TestPublishKeepsTTLOnExplicitDelayQueue(t *testing.T) {
 	require.NoError(t, b.Publish(context.Background(), &schema.Signature{Name: "t", RoutingKey: cfg.AMQP.DelayedQueue, ETA: &eta}))
 
 	key, msg := prov.lastPublish()
+	assert.Equal(t, cfg.AMQP.DelayedQueue+".2000", key)
+	assert.Empty(t, msg.Expiration, "the 2s bucket queue already has a queue TTL")
+}
+
+func TestPublishArbitraryETAUsesPerMessageTTL(t *testing.T) {
+	cfg := brokerConfig()
+	b, prov := testBroker(cfg)
+	eta := time.Now().UTC().Add(60 * time.Second)
+
+	require.NoError(t, b.Publish(context.Background(), &schema.Signature{Name: "t", ETA: &eta}))
+
+	key, msg := prov.lastPublish()
 	assert.Equal(t, cfg.AMQP.DelayedQueue, key)
 	assert.NotEmpty(t, msg.Expiration)
+}
+
+// TestPublishPastETAOnDelayQueueGoesToTaskQueue: a delay queue has no
+// consumer, so a message published there without a TTL never leaves.
+func TestPublishPastETAOnDelayQueueGoesToTaskQueue(t *testing.T) {
+	cfg := brokerConfig()
+	b, prov := testBroker(cfg)
+	past := time.Now().UTC().Add(-time.Second)
+
+	require.NoError(t, b.Publish(context.Background(), &schema.Signature{
+		Name:       "t",
+		RoutingKey: cfg.AMQP.DelayedQueue,
+		ETA:        &past,
+	}))
+
+	key, msg := prov.lastPublish()
+	assert.Equal(t, cfg.AMQP.BindingKey, key)
+	assert.Empty(t, msg.Expiration)
 }
 
 // TestPublishNeverSetsTTLOnOtherQueues: the failed and timeout queues have

@@ -258,7 +258,52 @@ func TestRetryTaskSchedulesRetryOnDelayedQueue(t *testing.T) {
 	assert.Equal(t, "paota_task_delayed_queue", published.RoutingKey)
 	assert.Equal(t, 1, published.RetriesDone)
 	require.NotNil(t, published.ETA)
-	assert.True(t, published.ETA.After(time.Now().UTC()))
+	wait := time.Until(*published.ETA)
+	assert.Greater(t, wait, 1500*time.Millisecond)
+	assert.LessOrEqual(t, wait, 2*time.Second)
+}
+
+// TestRetryTaskCapsDelayToRemainingTimeout: a 2 s retry must not keep the
+// task in the delay queue past a start timeout that expires sooner.
+func TestRetryTaskCapsDelayToRemainingTimeout(t *testing.T) {
+	registrar, brk := newRegistrar(t, testConfig())
+	createdAt := time.Now().UTC().Add(-59 * time.Second)
+	sig := &schema.Signature{
+		Name:        "sendEmail",
+		UUID:        "task_1",
+		RetryCount:  10,
+		RetriesDone: 4,
+		TaskTimeOut: 60,
+		CreatedAt:   &createdAt,
+	}
+
+	require.NoError(t, registrar.retryTask(sig))
+
+	published := brk.last()
+	require.NotNil(t, published.ETA)
+	wait := time.Until(*published.ETA)
+	assert.Less(t, wait, 1500*time.Millisecond, "retry waited %s, past the remaining start timeout", wait)
+	assert.Greater(t, wait, 200*time.Millisecond)
+}
+
+func TestRetryTaskTimedOutGoesToTimeoutQueue(t *testing.T) {
+	registrar, brk := newRegistrar(t, testConfig())
+	createdAt := time.Now().UTC().Add(-61 * time.Second)
+	sig := &schema.Signature{
+		Name:        "sendEmail",
+		UUID:        "task_1",
+		RetryCount:  10,
+		RetriesDone: 4,
+		TaskTimeOut: 60,
+		CreatedAt:   &createdAt,
+	}
+
+	require.NoError(t, registrar.retryTask(sig))
+
+	published := brk.last()
+	assert.Equal(t, "paota_task_timeout_queue", published.RoutingKey)
+	assert.Nil(t, published.ETA)
+	assert.Equal(t, 0, published.TaskTimeOut)
 }
 
 // TestRetryTaskAlwaysAdvancesRetriesDone guards against an infinite retry loop.
@@ -320,26 +365,14 @@ func TestRetryTaskWithNilAmqpConfig(t *testing.T) {
 	})
 }
 
-func TestGetRetryIntervalIsCapped(t *testing.T) {
+func TestGetRetryIntervalIsFixedTwoSeconds(t *testing.T) {
 	registrar, _ := newRegistrar(t, testConfig())
 
-	assert.Equal(t, 1*time.Second, registrar.getRetryInterval(1))
-	assert.Equal(t, 1*time.Second, registrar.getRetryInterval(2))
-	assert.Equal(t, 2*time.Second, registrar.getRetryInterval(3))
-	assert.Equal(t, 3*time.Second, registrar.getRetryInterval(4))
-	assert.Equal(t, 5*time.Second, registrar.getRetryInterval(5))
-	assert.Equal(t, 8*time.Second, registrar.getRetryInterval(6))
-	assert.Equal(t, maxRetryInterval, registrar.getRetryInterval(7))
-
-	// A heavily retried task must not spin for minutes computing its backoff.
-	done := make(chan time.Duration, 1)
-	go func() { done <- registrar.getRetryInterval(60) }()
-	select {
-	case d := <-done:
-		assert.Equal(t, maxRetryInterval, d)
-	case <-time.After(2 * time.Second):
-		t.Fatal("getRetryInterval(60) hung")
-	}
+	assert.Equal(t, time.Duration(0), registrar.getRetryInterval(0))
+	assert.Equal(t, 2*time.Second, registrar.getRetryInterval(1))
+	assert.Equal(t, 2*time.Second, registrar.getRetryInterval(2))
+	assert.Equal(t, 2*time.Second, registrar.getRetryInterval(7))
+	assert.Equal(t, 2*time.Second, registrar.getRetryInterval(60))
 }
 
 // --- timeout handling -------------------------------------------------------
@@ -353,6 +386,11 @@ func TestCheckTaskTimeout(t *testing.T) {
 	assert.False(t, registrar.checkTaskTimeout(&schema.Signature{TaskTimeOut: 30, CreatedAt: &fresh}))
 	assert.False(t, registrar.checkTaskTimeout(&schema.Signature{TaskTimeOut: 0, CreatedAt: &old}))
 	assert.False(t, registrar.checkTaskTimeout(&schema.Signature{TaskTimeOut: 30}))
+
+	// RabbitMQ can deliver a delayed message a few milliseconds before the
+	// start deadline because TTL is rounded down to whole milliseconds.
+	almost := time.Now().UTC().Add(-30*time.Second + 2*time.Millisecond)
+	assert.True(t, registrar.checkTaskTimeout(&schema.Signature{TaskTimeOut: 30, CreatedAt: &almost}))
 }
 
 func TestPushToTimeoutQueue(t *testing.T) {

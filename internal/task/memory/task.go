@@ -27,9 +27,9 @@ import (
 // context and every task was reported as timed out.
 const defaultMaxTaskExecutionDuration = 10 * time.Second
 
-// maxRetryInterval caps the Fibonacci backoff between retries.
-// TODO max cap move to config
-const maxRetryInterval = 10 * time.Second
+// retryInterval is the fixed wait before a failed task is moved from the
+// delay queue back to the task queue.
+const retryInterval = 2 * time.Second
 
 type DefaultTaskRegistrar struct {
 	registeredTasks *sync.Map
@@ -162,45 +162,9 @@ func (r *DefaultTaskRegistrar) amqpMsgProcessor(job interface{}) error {
 		return errors.ErrUnsupported
 	}
 
-	if len(amqpJob.Body) == 0 {
-		logger.ApplicationLogger.Error("empty message, return")
-		_ = amqpJob.Nack(false, false)
-		return appError.ErrEmptyMessage
-	}
-
-	var signature *schema.Signature
-	var err error
-
-	// Detect new-style message: metadata in headers
-	if _, ok := amqpJob.Headers["task_name"]; ok {
-		// Rebuild Signature from headers + RawArgs
-		signature, err = r.SignatureFromAmqpHeadersAndBody(amqpJob.Headers, amqpJob.Body)
-		if err != nil {
-			logger.ApplicationLogger.Error("failed to build signature from headers and body", err)
-			_ = amqpJob.Nack(false, false)
-			return err
-		}
-	} else {
-		// Fallback: full Signature in body
-		signature, err = schema.BytesToSignature(amqpJob.Body)
-		if err != nil {
-			logger.ApplicationLogger.Error("decode error in message, return")
-			_ = amqpJob.Nack(false, false)
-			return err
-		}
-		// Custom AMQP headers set by a producer that did not put them in the
-		// body; the body's own Headers win. Reserved keys are never custom.
-		if signature != nil {
-			signature.Headers = schema.CleanHeaders(signature.Headers)
-			for k, v := range schema.CustomHeaders(amqpJob.Headers) {
-				if signature.Headers == nil {
-					signature.Headers = make(map[string]string)
-				}
-				if _, ok := signature.Headers[k]; !ok {
-					signature.Headers[k] = v
-				}
-			}
-		}
+	signature, err := r.decodeDelivery(amqpJob)
+	if err != nil {
+		return err
 	}
 
 	if signature == nil || signature.Name == "" {
@@ -210,6 +174,58 @@ func (r *DefaultTaskRegistrar) amqpMsgProcessor(job interface{}) error {
 	}
 
 	return r.amqpProcessSignature(amqpJob, signature)
+}
+
+// decodeDelivery rebuilds a Signature from an AMQP delivery. Header-mode
+// messages carry metadata in AMQP headers; otherwise the body is a full
+// Signature. Decode failures nack the message without requeue.
+func (r *DefaultTaskRegistrar) decodeDelivery(amqpJob amqp.Delivery) (*schema.Signature, error) {
+	if len(amqpJob.Body) == 0 {
+		logger.ApplicationLogger.Error("empty message, return")
+		_ = amqpJob.Nack(false, false)
+		return nil, appError.ErrEmptyMessage
+	}
+
+	if _, ok := amqpJob.Headers["task_name"]; ok {
+		signature, err := r.SignatureFromAmqpHeadersAndBody(amqpJob.Headers, amqpJob.Body)
+		if err != nil {
+			logger.ApplicationLogger.Error("failed to build signature from headers and body", err)
+			_ = amqpJob.Nack(false, false)
+			return nil, err
+		}
+		return signature, nil
+	}
+
+	signature, err := schema.BytesToSignature(amqpJob.Body)
+	if err != nil {
+		logger.ApplicationLogger.Error("decode error in message, return")
+		_ = amqpJob.Nack(false, false)
+		return nil, err
+	}
+	mergeCustomHeadersFromDelivery(signature, amqpJob.Headers)
+	return signature, nil
+}
+
+// mergeCustomHeadersFromDelivery copies custom AMQP headers onto a body-mode
+// Signature. Headers already present on the Signature win, and reserved keys
+// are never treated as custom.
+func mergeCustomHeadersFromDelivery(signature *schema.Signature, headers amqp.Table) {
+	if signature == nil {
+		return
+	}
+	signature.Headers = schema.CleanHeaders(signature.Headers)
+	custom := schema.CustomHeaders(headers)
+	if len(custom) == 0 {
+		return
+	}
+	if signature.Headers == nil {
+		signature.Headers = make(map[string]string, len(custom))
+	}
+	for k, v := range custom {
+		if _, exists := signature.Headers[k]; !exists {
+			signature.Headers[k] = v
+		}
+	}
 }
 
 func (r *DefaultTaskRegistrar) amqpProcessSignature(amqpJob amqp.Delivery, signature *schema.Signature) (err error) {
@@ -386,13 +402,19 @@ func (r *DefaultTaskRegistrar) parkTask(amqpJob amqp.Delivery, signature *schema
 	return nil
 }
 
+// startTimeoutSlack covers RabbitMQ TTL rounding. Per-message TTL is stored
+// in whole milliseconds, so a delayed task can be delivered a few milliseconds
+// before CreatedAt+TaskTimeOut. Without this slack the start-timeout check
+// misses and the task runs after its delay has already finished.
+const startTimeoutSlack = 5 * time.Millisecond
+
 func (r *DefaultTaskRegistrar) checkTaskTimeout(signature *schema.Signature) bool {
 	if signature.TaskTimeOut == 0 || signature.CreatedAt == nil {
 		return false
 	}
 
-	elapsed := time.Since(*signature.CreatedAt).Seconds()
-	return elapsed >= float64(signature.TaskTimeOut)
+	deadline := signature.CreatedAt.Add(time.Duration(signature.TaskTimeOut) * time.Second)
+	return !time.Now().Before(deadline.Add(-startTimeoutSlack))
 }
 
 func (r *DefaultTaskRegistrar) pushToTimeoutAmqpQueue(signature *schema.Signature) error {
@@ -429,34 +451,65 @@ func (r *DefaultTaskRegistrar) retryTask(signature *schema.Signature) error {
 	}
 
 	// Case 2: Retry allowed
-	retryInterval := r.getRetryInterval(signature.RetriesDone + 1)
+	delay := r.getRetryInterval(signature.RetriesDone + 1)
 	signature.RetriesDone++
-	if retryInterval > 0 && cfg.DelayedQueue != "" {
+
+	// Start-timeout is counted from CreatedAt and is only checked when the
+	// task is consumed. A retry that waits the full 2 s can sit in the delay
+	// queue past the deadline, so the timeout fires late. Cap the wait so
+	// the task is back on the task queue in time for the timeout check.
+	if remaining, timedOut := r.remainingStartTimeout(signature); timedOut {
+		return r.releaseTimedOutRetry(signature)
+	} else if remaining > 0 && delay > remaining {
+		delay = remaining
+	}
+
+	if delay > 0 && cfg.DelayedQueue != "" {
 		signature.RoutingKey = cfg.DelayedQueue
-		eta := time.Now().UTC().Add(retryInterval)
+		eta := time.Now().UTC().Add(delay)
 		signature.ETA = &eta
 	} else {
 		// Without a delay queue the task goes straight back to its own queue;
 		// keeping a stale ETA here would have it published with an expiration.
 		signature.ETA = nil
+		if cfg.DelayedQueue != "" && signature.RoutingKey == cfg.DelayedQueue {
+			signature.RoutingKey = ""
+		}
 	}
 	return r.SendTask(signature)
 }
 
-func (r *DefaultTaskRegistrar) getRetryInterval(retryCount int) time.Duration {
-	// Base Fibonacci delay, in seconds.
-	//
-	// The cap is applied to the number of seconds rather than to the resulting
-	// Duration: Fibonacci(60) seconds does not fit in an int64 of nanoseconds,
-	// so converting first overflowed into a large negative delay that skipped
-	// the cap entirely and published the retry with no backoff at all.
-	seconds := utils.Fibonacci(retryCount)
-	maxSeconds := int(maxRetryInterval / time.Second)
-	if seconds < 0 || seconds > maxSeconds {
-		return maxRetryInterval
+// remainingStartTimeout is how long the task may still wait before its start
+// timeout. timedOut is true when the deadline has already passed. A zero
+// remaining with timedOut false means the task has no start timeout.
+func (r *DefaultTaskRegistrar) remainingStartTimeout(signature *schema.Signature) (time.Duration, bool) {
+	if signature.TaskTimeOut == 0 || signature.CreatedAt == nil {
+		return 0, false
 	}
+	deadline := signature.CreatedAt.Add(time.Duration(signature.TaskTimeOut) * time.Second)
+	remaining := time.Until(deadline)
+	if remaining <= startTimeoutSlack {
+		return 0, true
+	}
+	return remaining, false
+}
 
-	return time.Duration(seconds) * time.Second
+// releaseTimedOutRetry puts an already-expired task where the timeout path
+// can see it, instead of parking it in the delay queue for another backoff.
+func (r *DefaultTaskRegistrar) releaseTimedOutRetry(signature *schema.Signature) error {
+	if r.getAMQPConfig().TimeoutQueue != "" {
+		return r.pushToTimeoutAmqpQueue(signature)
+	}
+	signature.ETA = nil
+	signature.RoutingKey = ""
+	return r.SendTask(signature)
+}
+
+func (r *DefaultTaskRegistrar) getRetryInterval(retryCount int) time.Duration {
+	if retryCount < 1 {
+		return 0
+	}
+	return retryInterval
 }
 
 func (r *DefaultTaskRegistrar) SendTask(signature *schema.Signature) error {

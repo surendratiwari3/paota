@@ -168,8 +168,8 @@ The `Signature` struct represents a single task invocation and has the following
     - `Value`: Value of the argument.
 - `RoutingKey`: Directs a task to the correct queue. If left empty, it defaults to the queue's binding key for direct exchanges, or the queue name for other exchange types.
 - `Priority`: Priority of the task.
-- `RetryCount`: Defines how many times a failed task will be retried (default is 0). Each retry will be spaced out, with the delay increasing after each failure.
-- `RetryTimeout`: Sets the wait time before retrying a task. By default, it increases the wait time after each failed attempt using the Fibonacci sequence.
+- `RetryCount`: Defines how many times a failed task will be retried (default is 0). Each retry waits 2 seconds in the delay queue before returning to the task queue.
+- `RetryTimeout`: Carried on the signature for callers that set it. The retry wait itself is the fixed 2 second interval.
 - `IgnoreWhenTaskNotRegistered`: Flag to indicate whether to ignore the task when not registered.
 
 ### Task Function Format
@@ -250,9 +250,14 @@ that model:
   the binding key or the queue name), waits in `DelayedQueue` and is
   dead-lettered to the task queue when the ETA passes. An ETA on any other
   routing key, or with no `DelayedQueue` configured, is ignored and the task is
-  delivered at once: a TTL there could only delete it. RabbitMQ expires messages
-  from the head of a queue only, so a long delay can hold up shorter ones behind
-  it in the delay queue.
+  delivered at once: a TTL there could only delete it. Failed tasks wait a
+  fixed 2 seconds in `DelayedQueue.2000`, whose queue TTL is 2 seconds, and
+  are then dead-lettered to the task queue. Other delays still share
+  `DelayedQueue` with a per-message TTL; RabbitMQ expires messages from the
+  head of a queue only, so a long delay can hold up shorter ones behind it
+  there. A retry whose start timeout (`TaskTimeOut`) would expire during the
+  2 second wait is delayed only until that deadline, then moved to
+  `TimeoutQueue`.
 - **Tasks that cannot run** (unregistered name, or registered with a function
   that is not `func(*schema.Signature) error`) are parked in `FailedQueue`
   without their ETA, so they do not expire there. Without a `FailedQueue` they

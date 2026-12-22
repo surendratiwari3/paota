@@ -56,11 +56,10 @@ type WorkerPool struct {
 	// stopped is set once Stop has run; a stopped pool cannot be restarted.
 	stopped atomic.Bool
 
-	// consumerCtx is cancelled by Stop. It reaches a consumer even when Stop
-	// runs while the supervisor is between two StartConsumer calls, where
-	// StopConsumer finds nothing to stop.
+	// cancelConsumer cancels the consumer context from Stop. That reaches a
+	// consumer even when Stop runs while the supervisor is between two
+	// StartConsumer calls, where StopConsumer finds nothing to stop.
 	ctxMu          sync.Mutex
-	consumerCtx    context.Context
 	cancelConsumer context.CancelFunc
 }
 
@@ -215,15 +214,16 @@ func (wp *WorkerPool) Start() error {
 		return nil
 	}
 
+	consumerCtx, cancel := context.WithCancel(context.Background())
 	wp.ctxMu.Lock()
-	wp.consumerCtx, wp.cancelConsumer = context.WithCancel(context.Background())
+	wp.cancelConsumer = cancel
 	wp.ctxMu.Unlock()
 
 	logger.ApplicationLogger.Info("worker pool called")
 
 	wp.workerGroup.Start()
 
-	go wp.superviseConsumer()
+	go wp.superviseConsumer(consumerCtx)
 
 	logger.ApplicationLogger.Info("worker pool started")
 
@@ -247,7 +247,7 @@ func (wp *WorkerPool) Start() error {
 
 // superviseConsumer keeps the broker consumer running, reconnecting with
 // exponential backoff and jitter for as long as the pool is started.
-func (wp *WorkerPool) superviseConsumer() {
+func (wp *WorkerPool) superviseConsumer(ctx context.Context) {
 	defer close(wp.consumerDone)
 
 	delay := reconnectInitialDelay
@@ -257,7 +257,7 @@ func (wp *WorkerPool) superviseConsumer() {
 			return
 		}
 
-		err := wp.broker.StartConsumer(wp.getConsumerCtx(), wp.workerGroup)
+		err := wp.broker.StartConsumer(ctx, wp.workerGroup)
 		if err != nil {
 			logger.ApplicationLogger.Error("consumer exited:", err)
 		}
@@ -283,15 +283,6 @@ func (wp *WorkerPool) superviseConsumer() {
 			delay = reconnectMaxDelay
 		}
 	}
-}
-
-func (wp *WorkerPool) getConsumerCtx() context.Context {
-	wp.ctxMu.Lock()
-	defer wp.ctxMu.Unlock()
-	if wp.consumerCtx == nil {
-		return context.Background()
-	}
-	return wp.consumerCtx
 }
 
 func (wp *WorkerPool) isStopping() bool {

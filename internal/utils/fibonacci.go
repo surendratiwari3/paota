@@ -37,37 +37,37 @@ func Fibonacci(n int) int {
 	return curr
 }
 
-// JitterMsecSleep sleeps for a random duration in [min, max] milliseconds.
+// JitterMsecSleep sleeps for a random duration in [minMsec, maxMsec] milliseconds.
 //
 // Inputs are normalised rather than trusted: reversed bounds are swapped and
 // negative bounds are floored at zero. Previously a reversed or equal-and-
 // negative range made crypto/rand.Int panic with "argument to Int is <= 0",
 // and a rand.Reader failure dereferenced a nil *big.Int.
-func JitterMsecSleep(min, max int) {
-	if min > max {
-		min, max = max, min
+func JitterMsecSleep(minMsec, maxMsec int) {
+	if minMsec > maxMsec {
+		minMsec, maxMsec = maxMsec, minMsec
 	}
-	if min < 0 {
-		min = 0
+	if minMsec < 0 {
+		minMsec = 0
 	}
-	if max < 0 {
-		max = 0
+	if maxMsec < 0 {
+		maxMsec = 0
 	}
-	if max == min {
-		if max > 0 {
-			time.Sleep(time.Duration(max) * time.Millisecond)
+	if maxMsec == minMsec {
+		if maxMsec > 0 {
+			time.Sleep(time.Duration(maxMsec) * time.Millisecond)
 		}
 		return
 	}
 
-	// random number in [0, max-min]
-	nBig, err := rand.Int(rand.Reader, big.NewInt(int64(max-min+1)))
+	// random number in [0, maxMsec-minMsec]
+	nBig, err := rand.Int(rand.Reader, big.NewInt(int64(maxMsec-minMsec+1)))
 	if err != nil || nBig == nil {
 		// crypto/rand is unavailable; jitter is a best-effort optimisation so
 		// fall back to the math/rand source instead of panicking.
-		time.Sleep(time.Duration(mathrand.Intn(max-min+1)+min) * time.Millisecond)
+		time.Sleep(time.Duration(mathrand.Intn(maxMsec-minMsec+1)+minMsec) * time.Millisecond)
 		return
 	}
-	n := int(nBig.Int64()) + min
+	n := int(nBig.Int64()) + minMsec
 	time.Sleep(time.Duration(n) * time.Millisecond)
 }
