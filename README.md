@@ -168,8 +168,8 @@ The `Signature` struct represents a single task invocation and has the following
     - `Value`: Value of the argument.
 - `RoutingKey`: Directs a task to the correct queue. If left empty, it defaults to the queue's binding key for direct exchanges, or the queue name for other exchange types.
 - `Priority`: Priority of the task.
-- `RetryCount`: Defines how many times a failed task will be retried (default is 0). Each retry will be spaced out, with the delay increasing after each failure.
-- `RetryTimeout`: Sets the wait time before retrying a task. By default, it increases the wait time after each failed attempt using the Fibonacci sequence.
+- `RetryCount`: Defines how many times a failed task will be retried (default is 0). Each retry waits 2 seconds in the delay queue before returning to the task queue.
+- `RetryTimeout`: Carried on the signature for callers that set it. The retry wait itself is the fixed 2 second interval.
 - `IgnoreWhenTaskNotRegistered`: Flag to indicate whether to ignore the task when not registered.
 
 ### Task Function Format
@@ -196,6 +196,82 @@ example/consumer/main.go
 ```bash
 mockery --inpackage --all
 ```
+
+## Testing
+
+### Unit tests
+
+Mocks are gitignored, so generate them before the first run. The suite is run
+with `-race` because the worker pool, the connection pool and the task
+registrar are all shared between goroutines.
+
+```bash
+mockery --inpackage --all && go test -race ./...
+```
+
+### Integration tests
+
+The integration suite runs against a real RabbitMQ and covers reconnection,
+concurrent processing and no message loss across a broker restart. It is behind
+the `integration` build tag, so `go test ./...` stays hermetic.
+
+```bash
+docker run -d --name paota-rabbitmq -p 5672:5672 -e RABBITMQ_ERLANG_COOKIE=paota-test -e HOME=/tmp rabbitmq:3.13-management
+```
+
+`RABBITMQ_ERLANG_COOKIE` and `HOME=/tmp` work around Docker Desktop setups
+where RabbitMQ cannot read its cookie in `/var/lib/rabbitmq`
+(`.erlang.cookie: eacces`) and exits at boot; the cookie variable alone does
+not always help.
+
+```bash
+PAOTA_TEST_RABBITMQ_CONTAINER=paota-rabbitmq go test -race -tags=integration -timeout=30m ./integration/...
+```
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `PAOTA_TEST_AMQP_URL` | Broker to test against | `amqp://guest:guest@localhost:5672/` |
+| `PAOTA_TEST_RABBITMQ_CONTAINER` | Container name used to stop/restart the broker. The restart and outage tests are skipped when it is unset. | unset |
+
+## Delivery guarantees and runtime behaviour
+
+paota delivers **at least once**. A task can run twice if its worker loses the
+broker connection before it acknowledges, so tasks should be idempotent. Within
+that model:
+
+- **Graceful stop.** `Stop` (or SIGINT/SIGTERM) cancels the consumer, waits for
+  every task already handed to a worker to finish and be acknowledged, then
+  closes the channel. Prefetched messages that never reached a worker go back to
+  the queue. The wait is bounded by `MaxTaskExecutionDuration` plus three
+  publish-confirm timeouts plus 5 s.
+- **Stopped pools stay stopped.** `Start` on a stopped pool returns
+  `workerpool.ErrPoolStopped`; build a new pool instead.
+- **ETA.** A task with an ETA, published to the task queue (empty routing key,
+  the binding key or the queue name), waits in `DelayedQueue` and is
+  dead-lettered to the task queue when the ETA passes. An ETA on any other
+  routing key, or with no `DelayedQueue` configured, is ignored and the task is
+  delivered at once: a TTL there could only delete it. Failed tasks wait a
+  fixed 2 seconds in `DelayedQueue` with a per-message TTL, and are then
+  dead-lettered to the task queue. RabbitMQ expires messages from the head of
+  a queue only, so a long delay can hold up shorter ones behind it. A retry
+  whose start timeout (`TaskTimeOut`) would expire during the 2 second wait
+  is delayed only until that deadline, then moved to `TimeoutQueue`.
+- **Tasks that cannot run** (unregistered name, or registered with a function
+  that is not `func(*schema.Signature) error`) are parked in `FailedQueue`
+  without their ETA, so they do not expire there. Without a `FailedQueue` they
+  are rejected. Messages that are empty or cannot be decoded are rejected.
+- **Execution timeout.** A task that outlives `MaxTaskExecutionDuration` is
+  retried (or parked once its retries are used up) and its message is
+  acknowledged. Go cannot stop the running goroutine, so it keeps running in
+  the background; keep tasks within the limit.
+- **Connections.** Publishers share up to `ConnectionPoolSize` connections,
+  opening a channel per publish. Each consumer has its own connection, because
+  RabbitMQ blocks publishing connections under flow control and a consumer on
+  one could then no longer acknowledge.
+- **Prefetch.** `PrefetchCount: 0` defaults to twice the worker count instead of
+  RabbitMQ's "unlimited".
+- **Dispatch.** A message goes to whichever worker is free; one slow task no
+  longer holds up messages queued behind it.
 
 ## Benchmarks
 
