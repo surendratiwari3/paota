@@ -216,11 +216,13 @@ concurrent processing and no message loss across a broker restart. It is behind
 the `integration` build tag, so `go test ./...` stays hermetic.
 
 ```bash
-docker run -d --name paota-rabbitmq -p 5672:5672 -e RABBITMQ_ERLANG_COOKIE=paota-test rabbitmq:3.13-management
+docker run -d --name paota-rabbitmq -p 5672:5672 -e RABBITMQ_ERLANG_COOKIE=paota-test -e HOME=/tmp rabbitmq:3.13-management
 ```
 
-`RABBITMQ_ERLANG_COOKIE` works around Docker Desktop setups where RabbitMQ
-cannot read its generated cookie (`.erlang.cookie: eacces`) and exits at boot.
+`RABBITMQ_ERLANG_COOKIE` and `HOME=/tmp` work around Docker Desktop setups
+where RabbitMQ cannot read its cookie in `/var/lib/rabbitmq`
+(`.erlang.cookie: eacces`) and exits at boot; the cookie variable alone does
+not always help.
 
 ```bash
 PAOTA_TEST_RABBITMQ_CONTAINER=paota-rabbitmq go test -race -tags=integration -timeout=30m ./integration/...
