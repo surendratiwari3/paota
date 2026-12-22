@@ -1,6 +1,7 @@
 package workergroup
 
 import (
+	"context"
 	"sync"
 
 	"github.com/surendratiwari3/paota/internal/task"
@@ -9,7 +10,12 @@ import (
 
 type WorkerGroupInterface interface {
 	GetWorkerGroupName() string
+	GetConcurrency() uint
 	AssignJob(interface{})
+	// AssignJobContext hands job to a worker, waiting for one to be free. It
+	// returns false, without dispatching, if ctx is done or the group stops
+	// first.
+	AssignJobContext(ctx context.Context, job interface{}) bool
 	Stop()
 	Start()
 }
@@ -52,10 +58,14 @@ func NewWorkerGroup(concurrency uint, registrarInterface task.TaskRegistrarInter
 		lastAssignedWorkerIndex: -1,
 		quit:                    make(chan struct{}),
 	}
+	// Every worker reads from one shared channel, so a job goes to whichever
+	// worker is free. A channel per worker, filled round-robin, made a job wait
+	// behind a single slow task while the other workers sat idle.
+	jobs := make(chan interface{})
 	for i := uint(0); i < concurrency; i++ {
 		worker := &worker{
 			ID:         i,
-			JobChannel: make(chan interface{}),
+			JobChannel: jobs,
 		}
 		wrkGrp.Workers = append(wrkGrp.Workers, worker)
 	}
@@ -128,14 +138,19 @@ func (wg *workerGroup) process(job interface{}) {
 	}
 }
 
-// AssignJob assigns a job to a worker in a round-robin fashion.
+// AssignJob hands a job to the first free worker.
 // It returns without dispatching once the group has been stopped.
 func (wg *workerGroup) AssignJob(job interface{}) {
+	wg.AssignJobContext(context.Background(), job)
+}
+
+// AssignJobContext is AssignJob that gives up when ctx is done.
+func (wg *workerGroup) AssignJobContext(ctx context.Context, job interface{}) bool {
 	wg.mu.Lock()
 	if wg.stopped || len(wg.Workers) == 0 {
 		wg.mu.Unlock()
 		logger.ApplicationLogger.Warning("worker group is not accepting jobs, dropping job")
-		return
+		return false
 	}
 
 	wg.lastAssignedWorkerIndex = (wg.lastAssignedWorkerIndex + 1) % len(wg.Workers)
@@ -146,9 +161,17 @@ func (wg *workerGroup) AssignJob(job interface{}) {
 	// and bail out if the group is stopped while we wait.
 	select {
 	case selectedWorker.JobChannel <- job:
+		return true
 	case <-wg.quit:
 		logger.ApplicationLogger.Warning("worker group stopped while assigning job, dropping job")
+		return false
+	case <-ctx.Done():
+		return false
 	}
+}
+
+func (wg *workerGroup) GetConcurrency() uint {
+	return wg.Concurrency
 }
 
 func (wg *workerGroup) GetWorkerGroupName() string {

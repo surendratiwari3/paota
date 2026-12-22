@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,16 +22,28 @@ import (
 // AMQPBroker represents an AMQP broker
 type AMQPBroker struct {
 	config           *config.Config
-	ackChannel       chan uint64
 	connectionsMutex sync.Mutex
-	processingWG     sync.WaitGroup
 	amqpErrorChannel <-chan *amqp.Error
-	stopChannel      chan struct{}
-	doneStopChannel  chan struct{}
 	amqpProvider     provider.AmqpProviderInterface
-	// consuming guards StopConsumer so it can never block on a consumer that
-	// is not running.
-	consuming atomic.Bool
+
+	// run is the consumer currently running, nil when there is none. Each
+	// StartConsumer call gets its own stop and done channels: shared buffered
+	// channels used to carry a stale "stop" or "done" from one run into the
+	// next, so a restarted consumer exited at once or StopConsumer returned
+	// before the consumer had actually stopped.
+	runMu sync.Mutex
+	run   *consumerRun
+}
+
+// consumerRun is the state of one StartConsumer call.
+type consumerRun struct {
+	stop     chan struct{}
+	stopOnce sync.Once
+	done     chan struct{}
+}
+
+func (r *consumerRun) requestStop() {
+	r.stopOnce.Do(func() { close(r.stop) })
 }
 
 // globalAmqpProvider defined just for unit test cases
@@ -85,14 +98,10 @@ func NewAMQPBroker(configProvider config.ConfigProvider) (broker.Broker, error) 
 	}
 
 	amqpErrorChannel := make(chan *amqp.Error, 1)
-	stopChannel := make(chan struct{}, 1)
-	doneStopChannel := make(chan struct{}, 1)
 	amqpBroker := &AMQPBroker{
 		config:           cfg,
 		connectionsMutex: sync.Mutex{},
 		amqpErrorChannel: amqpErrorChannel,
-		stopChannel:      stopChannel,
-		doneStopChannel:  doneStopChannel,
 		amqpProvider:     globalAmqpProvider,
 	}
 
@@ -115,19 +124,67 @@ func NewAMQPBroker(configProvider config.ConfigProvider) (broker.Broker, error) 
 	return amqpBroker, nil
 }
 
-func (b *AMQPBroker) processDelivery(ctx context.Context, amqpMsg amqp.Delivery, workerGroup workergroup.WorkerGroupInterface) error {
-	defer b.processingWG.Done()
+// processDelivery hands one delivery to the worker group. It returns false if
+// the worker group did not take it (the consumer is stopping), in which case
+// the delivery is left unacknowledged and RabbitMQ redelivers it once the
+// channel closes.
+func (b *AMQPBroker) processDelivery(ctx context.Context, amqpMsg amqp.Delivery, workerGroup workergroup.WorkerGroupInterface, inflight *sync.WaitGroup) (bool, error) {
 	if len(amqpMsg.Body) == 0 {
-		logger.ApplicationLogger.Error("empty message, return")
-		err := amqpMsg.Nack(false, false)
-		if err != nil {
-			return err
-		} // multiple, requeue
-		return errors.ErrEmptyMessage // RabbitMQ down?
+		logger.ApplicationLogger.Error("empty message, rejecting")
+		if err := amqpMsg.Nack(false, false); err != nil {
+			return true, err
+		}
+		return true, errors.ErrEmptyMessage
 	}
 
-	workerGroup.AssignJob(amqpMsg)
-	return nil
+	// Count the delivery as in flight until a worker settles it, so a
+	// graceful stop can wait for the ack before it closes the channel.
+	inflight.Add(1)
+	amqpMsg.Acknowledger = newTrackingAcknowledger(amqpMsg.Acknowledger, inflight.Done)
+
+	if !workerGroup.AssignJobContext(ctx, amqpMsg) {
+		inflight.Done()
+		return false, nil
+	}
+	return true, nil
+}
+
+// trackingAcknowledger reports when a delivery has been settled. Each delivery
+// is settled once, and done is called exactly once whatever the outcome.
+type trackingAcknowledger struct {
+	inner amqp.Acknowledger
+	once  sync.Once
+	done  func()
+}
+
+func newTrackingAcknowledger(inner amqp.Acknowledger, done func()) *trackingAcknowledger {
+	return &trackingAcknowledger{inner: inner, done: done}
+}
+
+func (t *trackingAcknowledger) settled() { t.once.Do(t.done) }
+
+func (t *trackingAcknowledger) Ack(tag uint64, multiple bool) error {
+	defer t.settled()
+	if t.inner == nil {
+		return amqp.ErrClosed
+	}
+	return t.inner.Ack(tag, multiple)
+}
+
+func (t *trackingAcknowledger) Nack(tag uint64, multiple bool, requeue bool) error {
+	defer t.settled()
+	if t.inner == nil {
+		return amqp.ErrClosed
+	}
+	return t.inner.Nack(tag, multiple, requeue)
+}
+
+func (t *trackingAcknowledger) Reject(tag uint64, requeue bool) error {
+	defer t.settled()
+	if t.inner == nil {
+		return amqp.ErrClosed
+	}
+	return t.inner.Reject(tag, requeue)
 }
 
 // Publish sends a task to the AMQP broker.
@@ -161,11 +218,39 @@ func (b *AMQPBroker) Publish(ctx context.Context, signature *schema.Signature) e
 		Timestamp:    time.Now().UTC(),
 	}
 
+	routingKey := signature.RoutingKey
 	if delayMs := b.getTaskTTL(signature); delayMs > 0 {
-		amqpPublishMessage.Expiration = fmt.Sprint(delayMs)
+		switch {
+		case b.isDelayedQueueRoute(routingKey):
+			amqpPublishMessage.Expiration = fmt.Sprint(delayMs)
+		case b.getDelayedQueue() != "" && b.isTaskQueueRoute(routingKey):
+			// The delay queue dead-letters into the task queue once the TTL
+			// expires. A TTL on the task queue itself does nothing for a
+			// message that is consumed at once, and drops it (the task queue
+			// has no dead-letter exchange) when nobody is consuming.
+			routingKey = b.getDelayedQueue()
+			amqpPublishMessage.Expiration = fmt.Sprint(delayMs)
+		default:
+			// Any other queue (failed, timeout, another service's) has no
+			// way to release a delayed message, so a TTL would only ever
+			// delete it. Deliver it now instead.
+			logger.ApplicationLogger.Warnf("task %s has an ETA but routing key %q cannot delay it; publishing without delay",
+				signature.UUID, routingKey)
+		}
 	}
 
-	return b.amqpProvider.AmqpPublishWithConfirm(ctx, signature.RoutingKey, amqpPublishMessage, b.getExchangeName())
+	return b.amqpProvider.AmqpPublishWithConfirm(ctx, routingKey, amqpPublishMessage, b.getExchangeName())
+}
+
+// isDelayedQueueRoute reports whether routingKey addresses the delay queue.
+func (b *AMQPBroker) isDelayedQueueRoute(routingKey string) bool {
+	return b.getDelayedQueue() != "" && routingKey == b.getDelayedQueue()
+}
+
+// isTaskQueueRoute reports whether routingKey addresses this broker's task
+// queue, which is where the delay queue dead-letters to.
+func (b *AMQPBroker) isTaskQueueRoute(routingKey string) bool {
+	return routingKey == b.getRoutingKey() || routingKey == b.getTaskQueue()
 }
 
 // prepareMessageBodyAndHeaders returns the AMQP message body and headers.
@@ -316,32 +401,25 @@ func (b *AMQPBroker) setupExchangeQueueBinding() error {
 	return nil
 }
 
-// StopConsumer stops the AMQP consumer and waits for in-flight deliveries to be
-// handed off to the worker group.
-//
-// It is safe to call when no consumer is running: the previous implementation
-// blocked forever on an unbuffered stopChannel that nobody was reading.
+// StopConsumer stops the running consumer and waits until it has exited: new
+// deliveries stop, deliveries already handed to workers are acknowledged and
+// only then is the channel closed. It is safe to call when no consumer is
+// running, and more than once.
 func (b *AMQPBroker) StopConsumer() {
-	if !b.consuming.Load() {
+	b.runMu.Lock()
+	run := b.run
+	b.runMu.Unlock()
+
+	if run == nil {
 		logger.ApplicationLogger.Warning("stop requested but no consumer is running")
 		return
 	}
 
-	select {
-	case b.stopChannel <- struct{}{}:
-	default:
-		// A stop is already pending.
-	}
-
-	// Let deliveries already taken off the socket reach a worker, so nothing is
-	// dropped on the floor during shutdown.
-	if !waitTimeout(&b.processingWG, consumerStopTimeout) {
-		logger.ApplicationLogger.Warning("timed out draining in-flight deliveries")
-	}
+	run.requestStop()
 
 	select {
-	case <-b.doneStopChannel:
-	case <-time.After(consumerStopTimeout):
+	case <-run.done:
+	case <-time.After(b.drainTimeout() + consumerStopTimeout):
 		logger.ApplicationLogger.Warning("timed out waiting for consumer to stop")
 	}
 }
@@ -362,60 +440,107 @@ func waitTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 	}
 }
 
-// consumerStopTimeout bounds how long StopConsumer waits for the consumer loop
-// to acknowledge the stop request, so shutdown can never hang forever.
+// consumerStopTimeout bounds the parts of a stop that do not depend on task
+// run time, so shutdown can never hang forever.
 const consumerStopTimeout = 30 * time.Second
 
-// StartConsumer initializes the AMQP consumer. It returns when the consumer is
-// stopped (nil) or when the connection/channel is lost (non-nil error), leaving
-// the caller free to reconnect.
+// defaultTaskExecutionDuration mirrors the task registrar's default limit.
+const defaultTaskExecutionDuration = 10 * time.Second
+
+// drainTimeout is how long a stopping consumer waits for in-flight deliveries
+// to be acknowledged. The registrar settles every delivery within its
+// execution limit plus the time to publish a retry, so waiting that long
+// guarantees a finished task is never requeued and run twice.
+func (b *AMQPBroker) drainTimeout() time.Duration {
+	exec := defaultTaskExecutionDuration
+	if b.config.MaxTaskExecutionDuration > 0 {
+		exec = time.Duration(b.config.MaxTaskExecutionDuration) * time.Second
+	}
+	confirm := 5 * time.Second
+	if b.config.AMQP != nil && b.config.AMQP.PublishConfirmTimeout > 0 {
+		confirm = time.Duration(b.config.AMQP.PublishConfirmTimeout) * time.Second
+	}
+	return exec + 3*confirm + 5*time.Second
+}
+
+// StartConsumer runs a consumer until it is stopped (StopConsumer or ctx,
+// returning nil) or loses its connection or channel (returning an error), so
+// the caller can reconnect.
 func (b *AMQPBroker) StartConsumer(ctx context.Context, workerGroup workergroup.WorkerGroupInterface) error {
 	if workerGroup == nil {
 		return errors.ErrInvalidConfig
 	}
-	if !b.consuming.CompareAndSwap(false, true) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	run := &consumerRun{stop: make(chan struct{}), done: make(chan struct{})}
+	b.runMu.Lock()
+	if b.run != nil {
+		b.runMu.Unlock()
 		return fmt.Errorf("consumer is already running")
 	}
+	b.run = run
+	b.runMu.Unlock()
 	defer func() {
-		b.consuming.Store(false)
-		// Always signal completion so StopConsumer is released even when the
-		// consumer exits on its own (connection loss, context cancellation).
-		select {
-		case b.doneStopChannel <- struct{}{}:
-		default:
-		}
+		b.runMu.Lock()
+		b.run = nil
+		b.runMu.Unlock()
+		close(run.done)
 	}()
 
-	queueName := b.getTaskQueue()
-
-	conn, err := b.getConnection()
+	// The consumer gets a connection of its own: RabbitMQ blocks publishing
+	// connections under flow control, and a consumer sharing one could then
+	// no longer acknowledge, so the queue could never drain.
+	conn, err := b.amqpProvider.GetConsumerConnection()
 	if err != nil {
 		return err
 	}
-	defer func(amqpProvider provider.AmqpProviderInterface, i interface{}) {
-		if err := amqpProvider.ReleaseConnectionToPool(i); err != nil {
-			logger.ApplicationLogger.Error("failed to release connection to pool", err)
+	defer func() {
+		if !conn.IsClosed() {
+			_ = conn.Close()
 		}
-	}(b.amqpProvider, conn)
+	}()
 
-	// Create a channel
 	channel, _, err := b.amqpProvider.CreateAmqpChannel(conn, false)
 	if err != nil {
 		return err
 	}
-	defer func(channel *amqp.Channel) {
+
+	// Deliveries handed to workers; the channel must outlive them, because an
+	// ack on a closed channel fails and RabbitMQ then redelivers a task that
+	// has already run.
+	var inflight sync.WaitGroup
+	// dispatchCtx aborts a hand-over that is waiting for a free worker.
+	dispatchCtx, cancelDispatch := context.WithCancel(ctx)
+	defer cancelDispatch()
+	// A stop must not wait for a worker to free up just to hand over one more
+	// message; abandoning the hand-over leaves it unacked for redelivery.
+	go func() {
+		select {
+		case <-run.stop:
+			cancelDispatch()
+		case <-dispatchCtx.Done():
+		}
+	}()
+
+	healthy := true
+	defer func() {
+		if healthy && !waitTimeout(&inflight, b.drainTimeout()) {
+			logger.ApplicationLogger.Warning("timed out waiting for in-flight tasks to be acknowledged; they will be redelivered")
+		}
 		if err := b.amqpProvider.CloseAmqpChannel(channel); err != nil {
 			logger.ApplicationLogger.Error("failed to close amqp channel", err)
 		}
-	}(channel)
+	}()
 
-	// Channel QOS
-	if err = b.amqpProvider.SetChannelQoS(channel, b.getQueuePrefetchCount()); err != nil {
+	if err = b.amqpProvider.SetChannelQoS(channel, b.getQueuePrefetchCount(workerGroup)); err != nil {
 		logger.ApplicationLogger.Error("failed to set channel qos, exit", err)
 		return err
 	}
 
-	deliveries, err := b.amqpProvider.CreateConsumer(channel, queueName, workerGroup.GetWorkerGroupName())
+	consumerTag := consumerTagFor(workerGroup.GetWorkerGroupName())
+	deliveries, err := b.amqpProvider.CreateConsumer(channel, b.getTaskQueue(), consumerTag)
 	if err != nil {
 		logger.ApplicationLogger.Error("failed to get deliveries, exit", err)
 		return err
@@ -423,51 +548,75 @@ func (b *AMQPBroker) StartConsumer(ctx context.Context, workerGroup workergroup.
 
 	logger.ApplicationLogger.Info("[*] Waiting for messages. To exit press CTRL+C")
 
-	errorsChan := make(chan error, 1)
-	amqpErrorChannel := b.amqpErrorChannel
 	connClosed := conn.NotifyClose(make(chan *amqp.Error, 1))
 	chClosed := channel.NotifyClose(make(chan *amqp.Error, 1))
 	cancelled := channel.NotifyCancel(make(chan string, 1))
+
+	// stopConsuming asks RabbitMQ for no more deliveries; whatever was
+	// prefetched but not handed out is requeued when the channel closes.
+	stopConsuming := func() {
+		cancelDispatch()
+		if err := channel.Cancel(consumerTag, false); err != nil {
+			logger.ApplicationLogger.Warning("failed to cancel consumer: ", err)
+		}
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			logger.ApplicationLogger.Warning("context cancelled, consumer exiting")
+			stopConsuming()
+			return nil
+		case <-run.stop:
+			logger.ApplicationLogger.Warning("stop request in consumer, exit")
+			stopConsuming()
 			return nil
 		case tag := <-cancelled:
 			logger.ApplicationLogger.Error("RabbitMQ cancelled the consumer, exit")
 			return fmt.Errorf("consumer cancelled by broker: %s", tag)
-		case amqpErr := <-amqpErrorChannel:
+		case amqpErr := <-b.amqpErrorChannel:
 			logger.ApplicationLogger.Error("error in consumer, exit", amqpErr)
+			healthy = false
 			return amqpErr
-		case err := <-errorsChan:
-			logger.ApplicationLogger.Error("error in consumer, exit", err)
-			return err
 		case err := <-connClosed:
 			logger.ApplicationLogger.Error("AMQP connection closed — RabbitMQ restarted:", err)
+			healthy = false
 			return connectionError(err, "amqp connection closed")
 		case err := <-chClosed:
 			logger.ApplicationLogger.Error("AMQP channel closed — RabbitMQ restarted:", err)
+			healthy = false
 			return connectionError(err, "amqp channel closed")
 		case d, ok := <-deliveries:
 			if !ok {
 				logger.ApplicationLogger.Error("deliveries channel closed, exiting consumer loop")
+				healthy = false
 				return errors.ErrDeliveriesChannelClosed
 			}
-			b.processingWG.Add(1)
-			err := b.processDelivery(ctx, d, workerGroup)
+			accepted, err := b.processDelivery(dispatchCtx, d, workerGroup, &inflight)
 			if err != nil {
-				// A single bad delivery must not tear down the consumer;
-				// returning here used to stop consumption completely the first
-				// time an empty message arrived.
+				// A single bad delivery must not tear down the consumer.
 				logger.ApplicationLogger.Warning("delivery in error: ", err)
 			}
-		case <-b.stopChannel:
-			logger.ApplicationLogger.Warning("stop request in consumer, exit")
-			return nil
+			if !accepted {
+				// Stopping while waiting for a worker; the loop picks up
+				// the reason on its next turn.
+				continue
+			}
 		}
 	}
 }
+
+// consumerTagFor builds a consumer tag that is unique per consumer, so the
+// consumer can be cancelled by tag. An empty tag would be generated inside
+// amqp091 and never returned.
+func consumerTagFor(name string) string {
+	if name == "" {
+		name = "paota"
+	}
+	return fmt.Sprintf("%s-%d-%d", name, os.Getpid(), consumerSeq.Add(1))
+}
+
+var consumerSeq atomic.Uint64
 
 // connectionError normalises the nil *amqp.Error that NotifyClose delivers on a
 // graceful close into a non-nil error, so callers can rely on `err != nil`
@@ -491,8 +640,18 @@ func (b *AMQPBroker) getTimeoutQueue() string {
 	return b.config.AMQP.TimeoutQueue
 }
 
-func (b *AMQPBroker) getQueuePrefetchCount() int {
-	return b.config.AMQP.PrefetchCount
+// getQueuePrefetchCount returns the configured prefetch. Zero means unlimited
+// to RabbitMQ, which pulls the whole queue into this process's memory and
+// redelivers all of it on every restart, so it defaults to twice the number of
+// workers instead.
+func (b *AMQPBroker) getQueuePrefetchCount(workerGroup workergroup.WorkerGroupInterface) int {
+	if b.config.AMQP.PrefetchCount > 0 {
+		return b.config.AMQP.PrefetchCount
+	}
+	if workerGroup != nil && workerGroup.GetConcurrency() > 0 {
+		return int(workerGroup.GetConcurrency()) * 2
+	}
+	return 2
 }
 
 func (b *AMQPBroker) getDelayedQueueDLX() string {

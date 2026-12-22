@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,10 +50,8 @@ func (c *capturingProvider) lastPublish() (string, amqp.Publishing) {
 func testBroker(cfg *config.Config) (*AMQPBroker, *capturingProvider) {
 	prov := &capturingProvider{}
 	return &AMQPBroker{
-		config:          cfg,
-		amqpProvider:    prov,
-		stopChannel:     make(chan struct{}, 1),
-		doneStopChannel: make(chan struct{}, 1),
+		config:       cfg,
+		amqpProvider: prov,
 	}, prov
 }
 
@@ -179,7 +178,8 @@ func TestPublishDelayedMessageStillHasRoutingKey(t *testing.T) {
 
 	routingKey, msg := prov.lastPublish()
 	assert.NotEmpty(t, routingKey, "a delayed message must still be routable")
-	assert.Equal(t, "paota_task_binding_key", routingKey)
+	// It waits in the delay queue, which dead-letters it to the task queue.
+	assert.Equal(t, "paota_task_delayed_queue", routingKey)
 	assert.NotEmpty(t, msg.Expiration, "a delayed message must carry a TTL")
 }
 
@@ -331,7 +331,7 @@ func TestStartConsumerRejectsNilWorkerGroup(t *testing.T) {
 	err := b.StartConsumer(context.Background(), nil)
 
 	assert.Error(t, err)
-	assert.False(t, b.consuming.Load())
+	assert.Nil(t, b.run)
 }
 
 func TestConnectionErrorIsNeverNil(t *testing.T) {
@@ -352,3 +352,213 @@ func TestWaitTimeout(t *testing.T) {
 	assert.False(t, waitTimeout(&wg, 50*time.Millisecond), "a blocked wait group must time out")
 	wg.Done()
 }
+
+// --- hardening --------------------------------------------------------------
+
+// TestPublishRoutesDelayedTasksThroughDelayQueue: a task with an ETA must go
+// to the delay queue, not the task queue, where a TTL either does nothing (the
+// message is consumed at once) or deletes it (nobody is consuming).
+func TestPublishRoutesDelayedTasksThroughDelayQueue(t *testing.T) {
+	cfg := brokerConfig()
+	eta := time.Now().UTC().Add(5 * time.Second)
+
+	for _, rk := range []string{"", cfg.AMQP.BindingKey, cfg.TaskQueueName} {
+		b, prov := testBroker(cfg)
+		require.NoError(t, b.Publish(context.Background(), &schema.Signature{Name: "t", RoutingKey: rk, ETA: &eta}))
+
+		key, msg := prov.lastPublish()
+		assert.Equal(t, cfg.AMQP.DelayedQueue, key, "routing key %q", rk)
+		assert.NotEmpty(t, msg.Expiration, "routing key %q", rk)
+	}
+}
+
+func TestPublishKeepsTTLOnExplicitDelayQueue(t *testing.T) {
+	cfg := brokerConfig()
+	b, prov := testBroker(cfg)
+	eta := time.Now().UTC().Add(2 * time.Second)
+
+	require.NoError(t, b.Publish(context.Background(), &schema.Signature{Name: "t", RoutingKey: cfg.AMQP.DelayedQueue, ETA: &eta}))
+
+	key, msg := prov.lastPublish()
+	assert.Equal(t, cfg.AMQP.DelayedQueue, key)
+	assert.NotEmpty(t, msg.Expiration)
+}
+
+// TestPublishNeverSetsTTLOnOtherQueues: the failed and timeout queues have
+// nothing that releases a delayed message, so a TTL would only delete it.
+func TestPublishNeverSetsTTLOnOtherQueues(t *testing.T) {
+	cfg := brokerConfig()
+	eta := time.Now().UTC().Add(time.Hour)
+
+	for _, rk := range []string{cfg.AMQP.FailedQueue, cfg.AMQP.TimeoutQueue, "some_other_service"} {
+		b, prov := testBroker(cfg)
+		require.NoError(t, b.Publish(context.Background(), &schema.Signature{Name: "t", RoutingKey: rk, ETA: &eta}))
+
+		key, msg := prov.lastPublish()
+		assert.Equal(t, rk, key)
+		assert.Empty(t, msg.Expiration, "a TTL on %s would expire the message there", rk)
+	}
+}
+
+// TestPublishWithoutDelayQueueDoesNotExpire: with no delay queue configured an
+// ETA cannot be honoured; the task must still run rather than expire.
+func TestPublishWithoutDelayQueueDoesNotExpire(t *testing.T) {
+	cfg := brokerConfig()
+	cfg.AMQP.DelayedQueue = ""
+	b, prov := testBroker(cfg)
+	eta := time.Now().UTC().Add(time.Hour)
+
+	require.NoError(t, b.Publish(context.Background(), &schema.Signature{Name: "t", ETA: &eta}))
+
+	_, msg := prov.lastPublish()
+	assert.Empty(t, msg.Expiration)
+}
+
+func TestPrefetchDefaultsToWorkerCount(t *testing.T) {
+	cfg := brokerConfig()
+	b, _ := testBroker(cfg)
+	assert.Equal(t, 10, b.getQueuePrefetchCount(&stubWorkerGroup{concurrency: 3}), "explicit prefetch wins")
+
+	cfg.AMQP.PrefetchCount = 0
+	assert.Equal(t, 6, b.getQueuePrefetchCount(&stubWorkerGroup{concurrency: 3}),
+		"prefetch 0 means unlimited to RabbitMQ; it must default to a bound")
+	assert.Equal(t, 2, b.getQueuePrefetchCount(nil))
+}
+
+func TestDrainTimeoutCoversTaskExecution(t *testing.T) {
+	cfg := brokerConfig()
+	cfg.MaxTaskExecutionDuration = 120
+	cfg.AMQP.PublishConfirmTimeout = 2
+	b, _ := testBroker(cfg)
+
+	assert.GreaterOrEqual(t, b.drainTimeout(), 126*time.Second,
+		"a stop must wait at least as long as a task may run plus its retry publish")
+}
+
+// TestTrackingAcknowledgerSettlesOnce: the in-flight count must drop exactly
+// once per delivery, whichever way and however often it is settled.
+func TestTrackingAcknowledgerSettlesOnce(t *testing.T) {
+	for name, settle := range map[string]func(a amqp.Acknowledger) error{
+		"ack":    func(a amqp.Acknowledger) error { return a.Ack(1, false) },
+		"nack":   func(a amqp.Acknowledger) error { return a.Nack(1, false, true) },
+		"reject": func(a amqp.Acknowledger) error { return a.Reject(1, false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			wg.Add(1)
+			inner := &countingAcknowledger{}
+			tracked := newTrackingAcknowledger(inner, wg.Done)
+
+			require.NoError(t, settle(tracked))
+			assert.NotPanics(t, func() { _ = settle(tracked) }, "settling twice must not call Done twice")
+			assert.True(t, waitTimeout(&wg, time.Second))
+			assert.Equal(t, int64(2), inner.calls.Load(), "calls still reach RabbitMQ")
+		})
+	}
+}
+
+func TestTrackingAcknowledgerWithoutInner(t *testing.T) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	tracked := newTrackingAcknowledger(nil, wg.Done)
+
+	assert.ErrorIs(t, tracked.Ack(1, false), amqp.ErrClosed)
+	assert.True(t, waitTimeout(&wg, time.Second))
+}
+
+// TestProcessDeliveryNotAcceptedIsNotInFlight: a delivery the worker group
+// refuses (stopping) must not hold the drain open until it times out.
+func TestProcessDeliveryNotAcceptedIsNotInFlight(t *testing.T) {
+	b, _ := testBroker(brokerConfig())
+	var inflight sync.WaitGroup
+
+	accepted, err := b.processDelivery(context.Background(),
+		amqp.Delivery{Body: []byte("{}"), Acknowledger: &countingAcknowledger{}},
+		&stubWorkerGroup{refuse: true}, &inflight)
+
+	assert.NoError(t, err)
+	assert.False(t, accepted)
+	assert.True(t, waitTimeout(&inflight, time.Second))
+}
+
+func TestProcessDeliveryTracksUntilSettled(t *testing.T) {
+	b, _ := testBroker(brokerConfig())
+	var inflight sync.WaitGroup
+	wg := &stubWorkerGroup{}
+
+	accepted, err := b.processDelivery(context.Background(),
+		amqp.Delivery{Body: []byte("{}"), Acknowledger: &countingAcknowledger{}}, wg, &inflight)
+	require.NoError(t, err)
+	require.True(t, accepted)
+
+	assert.False(t, waitTimeout(&inflight, 50*time.Millisecond), "still in flight until a worker settles it")
+	require.NoError(t, wg.last.Ack(false))
+	assert.True(t, waitTimeout(&inflight, time.Second))
+}
+
+func TestConsumerTagsAreUnique(t *testing.T) {
+	a, b := consumerTagFor("group"), consumerTagFor("group")
+	assert.NotEqual(t, a, b)
+	assert.NotEmpty(t, consumerTagFor(""))
+}
+
+// TestStopConsumerHasNoStaleSignal: a consumer that exited on its own must not
+// leave a "done" behind that makes the next StopConsumer return early, and a
+// stop must not leak into the next run.
+func TestStopConsumerHasNoStaleSignal(t *testing.T) {
+	b, _ := testBroker(brokerConfig())
+
+	first := &consumerRun{stop: make(chan struct{}), done: make(chan struct{})}
+	b.run = first
+	first.requestStop()
+	first.requestStop()
+	b.run = nil
+	close(first.done)
+
+	second := &consumerRun{stop: make(chan struct{}), done: make(chan struct{})}
+	b.run = second
+	select {
+	case <-second.stop:
+		t.Fatal("a stop from the previous run reached the new one")
+	default:
+	}
+
+	returned := make(chan struct{})
+	go func() { b.StopConsumer(); close(returned) }()
+	select {
+	case <-returned:
+		t.Fatal("StopConsumer returned before the running consumer finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(second.done)
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("StopConsumer did not return after the consumer finished")
+	}
+}
+
+type countingAcknowledger struct{ calls atomic.Int64 }
+
+func (c *countingAcknowledger) Ack(uint64, bool) error        { c.calls.Add(1); return nil }
+func (c *countingAcknowledger) Nack(uint64, bool, bool) error { c.calls.Add(1); return nil }
+func (c *countingAcknowledger) Reject(uint64, bool) error     { c.calls.Add(1); return nil }
+
+type stubWorkerGroup struct {
+	concurrency uint
+	refuse      bool
+	last        amqp.Delivery
+}
+
+func (s *stubWorkerGroup) GetWorkerGroupName() string { return "stub" }
+func (s *stubWorkerGroup) GetConcurrency() uint       { return s.concurrency }
+func (s *stubWorkerGroup) AssignJob(job interface{})  { s.AssignJobContext(context.Background(), job) }
+func (s *stubWorkerGroup) AssignJobContext(_ context.Context, job interface{}) bool {
+	if s.refuse {
+		return false
+	}
+	s.last = job.(amqp.Delivery)
+	return true
+}
+func (s *stubWorkerGroup) Start() {}
+func (s *stubWorkerGroup) Stop()  {}

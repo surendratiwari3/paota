@@ -635,8 +635,10 @@ func TestProcessorRequeuesUnregisteredTaskWhenParkingFails(t *testing.T) {
 	assert.True(t, ack.requeued.Load())
 }
 
-func TestProcessorRejectsWrongTaskSignature(t *testing.T) {
-	registrar, _ := newRegistrar(t, testConfig())
+// TestProcessorParksWrongTaskSignature: a task registered with a shape the
+// processor cannot call used to be rejected, which deleted the message.
+func TestProcessorParksWrongTaskSignature(t *testing.T) {
+	registrar, brk := newRegistrar(t, testConfig())
 	// Registered, but not with the signature the processor can invoke.
 	require.NoError(t, registrar.RegisterTasks(map[string]interface{}{
 		"sendEmail": func() error { return nil },
@@ -646,7 +648,85 @@ func TestProcessorRejectsWrongTaskSignature(t *testing.T) {
 	err := registrar.Processor(newDelivery(ack, amqp.Table{"task_name": "sendEmail"}, []byte(`{}`)))
 
 	assert.ErrorIs(t, err, appError.ErrTaskMustBeFunc)
+	assert.Equal(t, int64(1), ack.acks.Load())
+	require.Equal(t, 1, brk.count())
+	assert.Equal(t, "paota_task_failed_queue", brk.last().RoutingKey)
+}
+
+func TestProcessorDropsWrongTaskSignatureWithoutFailedQueue(t *testing.T) {
+	cfg := testConfig()
+	cfg.AMQP.FailedQueue = ""
+	registrar, brk := newRegistrar(t, cfg)
+	require.NoError(t, registrar.RegisterTasks(map[string]interface{}{
+		"sendEmail": func() error { return nil },
+	}))
+
+	ack := &fakeAcknowledger{}
+	_ = registrar.Processor(newDelivery(ack, amqp.Table{"task_name": "sendEmail"}, []byte(`{}`)))
+
+	assert.Equal(t, 0, brk.count())
 	assert.Equal(t, int64(1), ack.nacks.Load())
+	assert.False(t, ack.requeued.Load())
+}
+
+// TestNamedTaskFuncTypeIsRunnable: a handler declared with a named function
+// type has the right shape but failed the type assertion and was dropped.
+func TestNamedTaskFuncTypeIsRunnable(t *testing.T) {
+	type handler func(*schema.Signature) error
+	registrar, _ := newRegistrar(t, testConfig())
+
+	var ran atomic.Bool
+	var h handler = func(*schema.Signature) error { ran.Store(true); return nil }
+	require.NoError(t, registrar.RegisterTasks(map[string]interface{}{"named": h}))
+
+	ack := &fakeAcknowledger{}
+	require.NoError(t, registrar.Processor(newDelivery(ack, amqp.Table{"task_name": "named"}, []byte(`{}`))))
+
+	assert.True(t, ran.Load())
+	assert.Equal(t, int64(1), ack.acks.Load())
+}
+
+// TestParkedUnregisteredTaskLosesETA: the failed queue has nothing that
+// releases a delayed message, so a parked task with an ETA would expire there.
+func TestParkedUnregisteredTaskLosesETA(t *testing.T) {
+	registrar, brk := newRegistrar(t, testConfig())
+
+	eta := time.Now().Add(time.Hour).Unix()
+	ack := &fakeAcknowledger{}
+	_ = registrar.Processor(newDelivery(ack, amqp.Table{"task_name": "unknown", "eta": eta}, []byte(`{}`)))
+
+	require.Equal(t, 1, brk.count())
+	assert.Nil(t, brk.last().ETA)
+}
+
+// TestTimedOutTaskKeepsItsSignature runs under -race: the task goroutine keeps
+// running after the timeout, and the retry used to rewrite the signature it
+// was still reading.
+func TestTimedOutTaskKeepsItsSignature(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxTaskExecutionDuration = 1
+	registrar, brk := newRegistrar(t, cfg)
+
+	finished := make(chan struct{})
+	var seen atomic.Value
+	require.NoError(t, registrar.RegisterTasks(map[string]interface{}{
+		"slow": func(sig *schema.Signature) error {
+			defer close(finished)
+			time.Sleep(1500 * time.Millisecond)
+			seen.Store([3]interface{}{sig.RetriesDone, sig.RoutingKey, sig.ETA == nil})
+			return nil
+		},
+	}))
+
+	ack := &fakeAcknowledger{}
+	require.NoError(t, registrar.Processor(newDelivery(ack,
+		amqp.Table{"task_name": "slow", "retry_count": int32(3), "routing_key": "paota_tasks"}, []byte(`{}`))))
+	<-finished
+
+	assert.Equal(t, [3]interface{}{0, "paota_tasks", true}, seen.Load(),
+		"the running task saw its signature changed by the retry")
+	require.Equal(t, 1, brk.count())
+	assert.Equal(t, 1, brk.last().RetriesDone)
 }
 
 func TestProcessorIgnoresUnsupportedJobType(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,7 @@ func (r *DefaultTaskRegistrar) RegisterTasks(namedTaskFuncs map[string]interface
 	}
 
 	for k, v := range namedTaskFuncs {
+		v = normaliseTaskFunc(k, v)
 		// Only count a name the first time it is seen; re-registering a task
 		// used to inflate the count forever.
 		if _, loaded := r.registeredTasks.Swap(k, v); !loaded {
@@ -63,6 +65,25 @@ func (r *DefaultTaskRegistrar) RegisterTasks(namedTaskFuncs map[string]interface
 		}
 	}
 	return nil
+}
+
+// taskFuncType is the only task shape the processor can run.
+var taskFuncType = reflect.TypeOf((func(*schema.Signature) error)(nil))
+
+// normaliseTaskFunc converts a named function type with the task shape (for
+// example `type Handler func(*schema.Signature) error`) to the plain function
+// type, which a type assertion would otherwise reject. Anything else is kept
+// as it is and logged, because the processor cannot run it.
+func normaliseTaskFunc(name string, fn interface{}) interface{} {
+	if _, ok := fn.(func(*schema.Signature) error); ok {
+		return fn
+	}
+	v := reflect.ValueOf(fn)
+	if v.Kind() == reflect.Func && v.Type().ConvertibleTo(taskFuncType) {
+		return v.Convert(taskFuncType).Interface()
+	}
+	logger.ApplicationLogger.Warnf("task %s is registered as %T; only func(*schema.Signature) error can be run, its messages will be parked", name, fn)
+	return fn
 }
 
 //  priority,
@@ -238,10 +259,15 @@ func (r *DefaultTaskRegistrar) amqpProcessSignature(amqpJob amqp.Delivery, signa
 
 	taskFunc, ok := registeredTaskFunc.(func(*schema.Signature) error)
 	if !ok {
-		logger.ApplicationLogger.Error("Invalid task function type")
-		_ = amqpJob.Nack(multiple, requeue)
+		// Rejecting the message here used to delete it. The task exists but
+		// this build cannot run it, which is the same situation as a task
+		// that is not registered: park it where it can be replayed.
+		logger.ApplicationLogger.Errorf("task %s is registered as %T, which cannot be run", signature.Name, registeredTaskFunc)
+		_ = r.parkTask(amqpJob, signature)
 		return appError.ErrTaskMustBeFunc
 	}
+	_ = multiple
+	_ = requeue
 
 	// Step 3: Execute task in goroutine (IMPORTANT)
 	go func() {
@@ -260,15 +286,17 @@ func (r *DefaultTaskRegistrar) amqpProcessSignature(amqpJob amqp.Delivery, signa
 			logger.ApplicationLogger.Warnf("Task %s failed: %v", signature.UUID, err)
 			// Retry on error
 			if retryErr := r.retryTask(signature); retryErr != nil {
-				_ = amqpJob.Nack(false, true)
+				settle(amqpJob.Nack(false, true), signature, "nack")
 				return retryErr
 			}
-			_ = amqpJob.Ack(false)
+			settle(amqpJob.Ack(false), signature, "ack")
 			return nil
 		}
 
 		// Success
-		return amqpJob.Ack(false)
+		ackErr := amqpJob.Ack(false)
+		settle(ackErr, signature, "ack")
+		return ackErr
 
 	case <-ctx.Done():
 		// Execution timeout reached
@@ -278,14 +306,28 @@ func (r *DefaultTaskRegistrar) amqpProcessSignature(amqpJob amqp.Delivery, signa
 			maxExec,
 		)
 
-		if retryErr := r.retryTask(signature); retryErr != nil {
-			_ = amqpJob.Nack(false, true)
+		// The task goroutine is still running and still reading its
+		// signature, so the retry works on a copy. Changing the shared one
+		// (RetriesDone, RoutingKey, ETA) raced with the running task.
+		retry := *signature
+		if retryErr := r.retryTask(&retry); retryErr != nil {
+			settle(amqpJob.Nack(false, true), signature, "nack")
 			return retryErr
 		}
 
 		// IMPORTANT: ACK original message
-		_ = amqpJob.Ack(false)
+		settle(amqpJob.Ack(false), signature, "ack")
 		return nil
+	}
+}
+
+// settle logs a failed ack or nack. The message stays unacknowledged and
+// RabbitMQ redelivers it when the channel closes, so the task can run again;
+// the log line is the only trace of why.
+func settle(err error, signature *schema.Signature, what string) {
+	if err != nil {
+		logger.ApplicationLogger.Errorf("failed to %s task uuid=%s name=%s, it will be redelivered: %v",
+			what, signature.UUID, signature.Name, err)
 	}
 }
 
@@ -300,22 +342,35 @@ func (r *DefaultTaskRegistrar) handleUnregisteredTask(amqpJob amqp.Delivery, sig
 		return appError.ErrTaskNotRegistered
 	}
 
-	if failedQueue := r.getAMQPConfig().FailedQueue; failedQueue != "" {
-		logger.ApplicationLogger.Errorf("Task %s is not registered, parking it in %s", signature.Name, failedQueue)
-		parked := *signature
-		parked.RoutingKey = failedQueue
-		if err := r.SendTask(&parked); err == nil {
-			_ = amqpJob.Ack(false)
-			return appError.ErrTaskNotRegistered
-		}
-		logger.ApplicationLogger.Error("failed to park unregistered task, requeueing")
-		_ = amqpJob.Nack(false, true)
-		return appError.ErrTaskNotRegistered
+	logger.ApplicationLogger.Errorf("Task %s is not registered", signature.Name)
+	_ = r.parkTask(amqpJob, signature)
+	return appError.ErrTaskNotRegistered
+}
+
+// parkTask moves a task this worker cannot run to the failed queue and
+// settles the original delivery. Without a failed queue the message is
+// rejected, which deletes it unless the task queue has a dead-letter exchange.
+func (r *DefaultTaskRegistrar) parkTask(amqpJob amqp.Delivery, signature *schema.Signature) error {
+	failedQueue := r.getAMQPConfig().FailedQueue
+	if failedQueue == "" {
+		logger.ApplicationLogger.Errorf("no failed queue is configured, dropping task uuid=%s name=%s", signature.UUID, signature.Name)
+		settle(amqpJob.Nack(false, false), signature, "nack")
+		return nil
 	}
 
-	logger.ApplicationLogger.Errorf("Task %s is not registered and no failed queue is configured, dropping", signature.Name)
-	_ = amqpJob.Nack(false, false)
-	return appError.ErrTaskNotRegistered
+	parked := *signature
+	parked.RoutingKey = failedQueue
+	// Nothing releases a message from the failed queue, so a leftover ETA
+	// would only make RabbitMQ expire (delete) it there.
+	parked.ETA = nil
+	if err := r.SendTask(&parked); err != nil {
+		logger.ApplicationLogger.Error("failed to park task, requeueing: ", err)
+		settle(amqpJob.Nack(false, true), signature, "nack")
+		return err
+	}
+	logger.ApplicationLogger.Warnf("parked task uuid=%s name=%s in %s", signature.UUID, signature.Name, failedQueue)
+	settle(amqpJob.Ack(false), signature, "ack")
+	return nil
 }
 
 func (r *DefaultTaskRegistrar) checkTaskTimeout(signature *schema.Signature) bool {

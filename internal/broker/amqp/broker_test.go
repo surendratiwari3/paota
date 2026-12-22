@@ -79,7 +79,7 @@ func TestAMQPBrokerGetRoutingKey(t *testing.T) {
 	require.Equal(t, "test_queue", broker.getRoutingKey(), "Routing key should match the direct exchange binding key")
 	require.Equal(t, "fanout", broker.getExchangeType(), "exchange name key should match")
 	require.Equal(t, "delay_queue", broker.getDelayedQueue(), "delay_queue name key should match")
-	require.Equal(t, 100, broker.getQueuePrefetchCount(), "prefetch count key should match")
+	require.Equal(t, 100, broker.getQueuePrefetchCount(nil), "prefetch count key should match")
 	require.Equal(t, "exchange", broker.getExchangeName(), "Exchange key should match")
 	require.Equal(t, "exchange", broker.getDelayedQueueDLX(), "Exchange key should match")
 }

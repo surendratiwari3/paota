@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -230,4 +231,172 @@ func TestConcurrentPoolAccess(t *testing.T) {
 	wg.Wait()
 
 	assert.LessOrEqual(t, len(prov.ConnectionPool), 4)
+}
+
+// --- shared pool --------------------------------------------------------------
+
+// fakeDialer hands out placeholder connections and counts dials. A zero value
+// amqp.Connection reports itself open, which is all the pool looks at.
+type fakeDialer struct {
+	mu    sync.Mutex
+	dials int
+	fail  bool
+	delay time.Duration
+}
+
+func (f *fakeDialer) dial() (*amqp.Connection, error) {
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dials++
+	if f.fail {
+		return nil, assert.AnError
+	}
+	return &amqp.Connection{}, nil
+}
+
+func (f *fakeDialer) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dials
+}
+
+// TestConcurrentGetsShareConnections: 200 concurrent publishers must not open
+// more connections than the pool size. Handing connections out exclusively
+// used to dial one per concurrent publish.
+func TestConcurrentGetsShareConnections(t *testing.T) {
+	d := &fakeDialer{delay: 5 * time.Millisecond}
+	prov := &amqpProvider{amqpConf: poolConfig(3), dial: d.dial}
+
+	var wg sync.WaitGroup
+	var failures sync.Map
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			conn, err := prov.GetConnectionFromPool()
+			if err != nil || conn == nil {
+				failures.Store(i, err)
+				return
+			}
+			_ = prov.ReleaseConnectionToPool(conn)
+		}(i)
+	}
+	wg.Wait()
+
+	failures.Range(func(k, v interface{}) bool { t.Errorf("get %v failed: %v", k, v); return true })
+	assert.LessOrEqual(t, d.count(), 3)
+	assert.Len(t, prov.ConnectionPool, d.count())
+}
+
+func TestGetConnectionFromPoolReusesWithoutRelease(t *testing.T) {
+	d := &fakeDialer{}
+	prov := &amqpProvider{amqpConf: poolConfig(1), dial: d.dial}
+
+	first, err := prov.GetConnectionFromPool()
+	require.NoError(t, err)
+	second, err := prov.GetConnectionFromPool()
+	require.NoError(t, err)
+
+	assert.Same(t, first, second, "a pool of one shares its connection")
+	assert.Equal(t, 1, d.count())
+}
+
+func TestGetConnectionFromPoolRoundRobins(t *testing.T) {
+	a, b := &amqp.Connection{}, &amqp.Connection{}
+	prov := &amqpProvider{amqpConf: poolConfig(2), ConnectionPool: []*amqp.Connection{a, b}}
+
+	seen := map[*amqp.Connection]int{}
+	for i := 0; i < 10; i++ {
+		c, err := prov.GetAmqpConnection()
+		require.NoError(t, err)
+		seen[c]++
+	}
+	assert.Equal(t, 5, seen[a])
+	assert.Equal(t, 5, seen[b])
+}
+
+// TestGetConnectionFromPoolFallsBackWhenGrowingFails: with one connection up
+// and the dial for the second failing, publishers keep using the first.
+func TestGetConnectionFromPoolFallsBackWhenGrowingFails(t *testing.T) {
+	live := &amqp.Connection{}
+	d := &fakeDialer{fail: true}
+	prov := &amqpProvider{amqpConf: poolConfig(2), ConnectionPool: []*amqp.Connection{live}, dial: d.dial}
+
+	for i := 0; i < 3; i++ {
+		c, err := prov.GetAmqpConnection()
+		require.NoError(t, err)
+		assert.Same(t, live, c)
+	}
+}
+
+func TestReleaseKeepsSharedConnectionInPool(t *testing.T) {
+	d := &fakeDialer{}
+	prov := &amqpProvider{amqpConf: poolConfig(2), dial: d.dial}
+
+	conn, err := prov.GetConnectionFromPool()
+	require.NoError(t, err)
+	require.NoError(t, prov.ReleaseConnectionToPool(conn))
+	require.NoError(t, prov.ReleaseConnectionToPool(conn))
+
+	assert.Len(t, prov.ConnectionPool, 1, "releasing a pooled connection must not duplicate it")
+}
+
+// TestConsumerConnectionIsNotShared: the consumer's connection must stay out
+// of the publisher pool, and Close must still close it.
+func TestConsumerConnectionIsNotShared(t *testing.T) {
+	d := &fakeDialer{}
+	prov := &amqpProvider{amqpConf: poolConfig(2), dial: d.dial}
+
+	conn, err := prov.GetConsumerConnection()
+	require.NoError(t, err)
+	require.NotNil(t, conn)
+
+	assert.Empty(t, prov.ConnectionPool)
+	assert.Contains(t, prov.dedicated, conn)
+
+	prov.removeConnection(conn)
+	assert.NotContains(t, prov.dedicated, conn, "a dead consumer connection is forgotten")
+}
+
+func TestConsumerConnectionAfterClose(t *testing.T) {
+	prov := &amqpProvider{amqpConf: poolConfig(1), dial: (&fakeDialer{}).dial}
+	require.NoError(t, prov.CloseConnection())
+
+	_, err := prov.GetConsumerConnection()
+	assert.ErrorIs(t, err, appErrors.ErrConnectionPoolClosed)
+}
+
+func TestConsumerConnectionDialFailure(t *testing.T) {
+	prov := &amqpProvider{amqpConf: poolConfig(1), dial: (&fakeDialer{fail: true}).dial}
+
+	conn, err := prov.GetConsumerConnection()
+	assert.Nil(t, conn)
+	assert.Error(t, err)
+}
+
+// TestCloseWakesWaitingGetters: callers waiting for an in-progress dial must
+// return as soon as the provider is closed, not when the dial finishes.
+func TestCloseWakesWaitingGetters(t *testing.T) {
+	unblock := make(chan struct{})
+	prov := &amqpProvider{amqpConf: poolConfig(1), dial: func() (*amqp.Connection, error) {
+		<-unblock
+		return nil, assert.AnError
+	}}
+
+	var returned atomic.Int64
+	for i := 0; i < 5; i++ {
+		go func() { _, _ = prov.GetConnectionFromPool(); returned.Add(1) }()
+	}
+	time.Sleep(50 * time.Millisecond)
+	require.NoError(t, prov.CloseConnection())
+
+	// Four callers were waiting on the one dial in progress.
+	assert.Eventually(t, func() bool { return returned.Load() == 4 }, time.Second, 10*time.Millisecond,
+		"getters waiting on a dial hung after Close")
+	close(unblock)
+	assert.Eventually(t, func() bool { return returned.Load() == 5 }, time.Second, 10*time.Millisecond)
+	assert.Empty(t, prov.ConnectionPool)
 }

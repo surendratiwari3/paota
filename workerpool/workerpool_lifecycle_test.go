@@ -62,7 +62,11 @@ type fakeWorkerGroup struct {
 
 func (f *fakeWorkerGroup) GetWorkerGroupName() string { return "test" }
 func (f *fakeWorkerGroup) AssignJob(interface{})      {}
-func (f *fakeWorkerGroup) Start()                     { f.started.Store(true) }
+func (f *fakeWorkerGroup) GetConcurrency() uint       { return 1 }
+func (f *fakeWorkerGroup) AssignJobContext(context.Context, interface{}) bool {
+	return true
+}
+func (f *fakeWorkerGroup) Start() { f.started.Store(true) }
 func (f *fakeWorkerGroup) Stop() {
 	f.stopped.Store(true)
 	if f.stopOrder != nil {
@@ -403,3 +407,51 @@ func TestBrokerAndBackendAccessors(t *testing.T) {
 }
 
 var _ factory.IFactory = &fakeFactory{}
+
+// TestStartAfterStopFails: restarting a stopped pool used to run the consumer
+// supervisor a second time and panic closing consumerDone twice.
+func TestStartAfterStopFails(t *testing.T) {
+	brk := &fakeBroker{blockUntil: make(chan struct{})}
+	pool := newTestPool(t, brk, &fakeWorkerGroup{}, nil)
+
+	done := make(chan error, 1)
+	go func() { done <- pool.Start() }()
+	require.Eventually(t, func() bool { return brk.startCalls.Load() == 1 }, 2*time.Second, 10*time.Millisecond)
+	pool.Stop()
+	require.NoError(t, <-done)
+
+	assert.NotPanics(t, func() {
+		assert.ErrorIs(t, pool.Start(), ErrPoolStopped)
+	})
+}
+
+// ctxBroker ignores StopConsumer, like a broker whose consumer the supervisor
+// started after StopConsumer looked; only the context can stop it.
+type ctxBroker struct {
+	fakeBroker
+	ctxSeen chan context.Context
+}
+
+func (c *ctxBroker) StartConsumer(ctx context.Context, _ workergroup.WorkerGroupInterface) error {
+	c.ctxSeen <- ctx
+	<-ctx.Done()
+	return nil
+}
+
+func (c *ctxBroker) StopConsumer() {}
+
+func TestStopCancelsConsumerContext(t *testing.T) {
+	brk := &ctxBroker{ctxSeen: make(chan context.Context, 1)}
+	pool := newTestPool(t, brk, &fakeWorkerGroup{}, nil)
+
+	done := make(chan error, 1)
+	go func() { done <- pool.Start() }()
+	ctx := <-brk.ctxSeen
+
+	start := time.Now()
+	pool.Stop()
+	require.NoError(t, <-done)
+
+	assert.Error(t, ctx.Err(), "the consumer context must be cancelled by Stop")
+	assert.Less(t, time.Since(start), 5*time.Second, "Stop waited for a consumer it could have cancelled")
+}

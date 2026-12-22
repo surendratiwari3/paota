@@ -41,20 +41,53 @@ type AmqpProviderInterface interface {
 	DeclareQueue(channel *amqp.Channel, queueName string, declareQueueArgs amqp.Table) error
 	DeclareExchange(channel *amqp.Channel, exchangeName string, exchangeType string) error
 	GetConnectionFromPool() (interface{}, error)
+	// GetConsumerConnection dials a connection used by one consumer only.
+	// RabbitMQ blocks publishing connections under flow control; a consumer
+	// sharing one could then no longer ack, and the queue could not drain.
+	GetConsumerConnection() (*amqp.Connection, error)
 	QueueExchangeBind(channel *amqp.Channel, queueName string, routingKey string, exchangeName string) error
 	ReleaseConnectionToPool(interface{}) error
 	SetChannelQoS(channel *amqp.Channel, prefetchCount int) error
 }
 
 type amqpProvider struct {
-	amqpConf         *config.AMQPConfig
+	amqpConf *config.AMQPConfig
+	// ConnectionPool holds the shared publisher connections, at most
+	// poolSize() of them. amqp091 connections are safe for concurrent use, so
+	// publishers share them round-robin and only open a channel each.
 	ConnectionPool   []*amqp.Connection
 	connectionsMutex sync.Mutex
-	closed           bool
+	// dialsDone is signalled whenever a pool dial finishes, waking callers
+	// that found the pool empty while every slot was already being dialled.
+	dialsDone *sync.Cond
+	dialing   int
+	next      int
+	// dedicated tracks consumer connections, which are not shared, so that
+	// CloseConnection can still close them.
+	dedicated map[*amqp.Connection]struct{}
+	closed    bool
+	// dial is CreateConnection; tests replace it.
+	dial func() (*amqp.Connection, error)
 }
 
 func NewAmqpProvider(amqpConfig *config.AMQPConfig) AmqpProviderInterface {
 	return &amqpProvider{amqpConf: amqpConfig}
+}
+
+func (ap *amqpProvider) dialConnection() (*amqp.Connection, error) {
+	if ap.dial != nil {
+		return ap.dial()
+	}
+	return ap.CreateConnection()
+}
+
+// cond returns the condition variable bound to connectionsMutex. The zero
+// value amqpProvider is usable, so it is created lazily; callers hold the lock.
+func (ap *amqpProvider) cond() *sync.Cond {
+	if ap.dialsDone == nil {
+		ap.dialsDone = sync.NewCond(&ap.connectionsMutex)
+	}
+	return ap.dialsDone
 }
 
 func (ap *amqpProvider) CreateAmqpChannel(conn *amqp.Connection, confirm bool) (*amqp.Channel, chan amqp.Confirmation, error) {
@@ -159,14 +192,18 @@ func (ap *amqpProvider) AmqpPublish(ctx context.Context, channel *amqp.Channel, 
 	return err
 }
 
-// DiscardConnection closes a connection instead of returning it to the pool.
+// DiscardConnection drops a connection from the pool and closes it. Pooled
+// connections are shared by every publisher, so only call this for a
+// connection that is known to be unusable.
 func (ap *amqpProvider) DiscardConnection(conn interface{}) error {
-	// actually close it
-	if c, ok := conn.(*amqp.Connection); ok && c != nil {
+	c, ok := conn.(*amqp.Connection)
+	if !ok || c == nil {
+		return nil
+	}
+	ap.removeConnection(c)
+	if !c.IsClosed() {
 		_ = c.Close()
 	}
-
-	// do not return to pool → it gets dropped
 	return nil
 }
 
@@ -202,35 +239,31 @@ func (ap *amqpProvider) AmqpPublishWithConfirm(ctx context.Context, routingKey s
 }
 
 func (ap *amqpProvider) publishOnce(ctx context.Context, routingKey string, amqpMsg amqp.Publishing, exchangeName string) error {
-	// Get a connection from the pool
+	// Pooled connections are shared: a channel is cheap and per publish, the
+	// connection is not and is never handed out exclusively.
 	conn, err := ap.GetAmqpConnection()
 	if err != nil {
 		return err
 	}
-
-	// Track if connection should be discarded
-	publishHadError := false
-
-	// Return connection or discard it depending on result
+	// A failed publish only says something about the connection when the
+	// connection itself is gone; a channel-level error (unknown exchange, a
+	// nack, a slow confirm) must not tear down a connection other publishers
+	// are using at the same moment.
 	defer func() {
-		if publishHadError {
-			_ = ap.DiscardConnection(conn) // REMOVE bad connection from pool
-		} else {
-			_ = ap.ReleaseConnectionToPool(conn) // Return good connection to pool
+		if conn.IsClosed() {
+			_ = ap.DiscardConnection(conn)
 		}
 	}()
 
 	// Create channel with confirms enabled
 	channel, confirmChan, err := ap.CreateAmqpChannel(conn, true)
 	if err != nil {
-		publishHadError = true
 		return err
 	}
 	defer func() {
 		_ = ap.CloseAmqpChannel(channel)
 	}()
 
-	// Publish
 	err = channel.PublishWithContext(ctx,
 		exchangeName,
 		routingKey,
@@ -238,9 +271,7 @@ func (ap *amqpProvider) publishOnce(ctx context.Context, routingKey string, amqp
 		false,
 		amqpMsg,
 	)
-
 	if err != nil {
-		publishHadError = true
 		return fmt.Errorf("failed to publish: %w", err)
 	}
 
@@ -251,24 +282,17 @@ func (ap *amqpProvider) publishOnce(ctx context.Context, routingKey string, amqp
 	select {
 	case confirmed, ok := <-confirmChan:
 		if !ok {
-			publishHadError = true
 			return fmt.Errorf("publish confirm channel closed (connection probably reset)")
 		}
-
 		if !confirmed.Ack {
-			publishHadError = true
 			return fmt.Errorf("message not acked by broker")
 		}
-
-		// Confirm OK → connection is healthy
 		return nil
 
 	case <-ctx.Done():
-		publishHadError = true
 		return fmt.Errorf("publish confirm aborted: %w", ctx.Err())
 
 	case <-timer.C:
-		publishHadError = true
 		return fmt.Errorf("publish confirm timeout")
 	}
 }
@@ -308,13 +332,18 @@ func (ap *amqpProvider) SetChannelQoS(channel *amqp.Channel, prefetchCount int) 
 	)
 }
 
-// CloseConnection closes every pooled connection and marks the provider as
-// closed. It is idempotent and safe to call during shutdown.
+// CloseConnection closes every pooled and consumer connection and marks the
+// provider as closed. It is idempotent and safe to call during shutdown.
 func (ap *amqpProvider) CloseConnection() error {
 	ap.connectionsMutex.Lock()
 	pool := ap.ConnectionPool
 	ap.ConnectionPool = nil
+	for c := range ap.dedicated {
+		pool = append(pool, c)
+	}
+	ap.dedicated = nil
 	ap.closed = true
+	ap.cond().Broadcast()
 	ap.connectionsMutex.Unlock()
 
 	var firstErr error
@@ -389,7 +418,7 @@ func (ap *amqpProvider) CreateConnectionPool() error {
 
 	// Create all connections first (NO watchers here)
 	for i := 0; i < poolSize; i++ {
-		newConn, err := ap.CreateConnection()
+		newConn, err := ap.dialConnection()
 		if err != nil {
 			// Cleanup previously created connections
 			closeAll(connPool)
@@ -438,8 +467,9 @@ func (ap *amqpProvider) watchConnection(conn *amqp.Connection) {
 	if conn == nil {
 		return
 	}
+	closed := conn.NotifyClose(make(chan *amqp.Error, 1))
 	go func() {
-		if err := <-conn.NotifyClose(make(chan *amqp.Error, 1)); err != nil {
+		if err := <-closed; err != nil {
 			logger.ApplicationLogger.Warning("amqp connection closed, removing from pool: ", err)
 		}
 		ap.removeConnection(conn)
@@ -450,17 +480,19 @@ func (ap *amqpProvider) removeConnection(dead *amqp.Connection) {
 	ap.connectionsMutex.Lock()
 	defer ap.connectionsMutex.Unlock()
 
+	delete(ap.dedicated, dead)
 	for i, c := range ap.ConnectionPool {
 		if c == dead {
-			ap.ConnectionPool = append(ap.ConnectionPool[:i], ap.ConnectionPool[i+1:]...)
+			ap.ConnectionPool = append(ap.ConnectionPool[:i:i], ap.ConnectionPool[i+1:]...)
 			return
 		}
 	}
 }
 
-// ReleaseConnectionToPool releases a connection back to the pool.
-// Dead connections are dropped rather than recycled, and the pool never grows
-// beyond the configured size.
+// ReleaseConnectionToPool hands a connection back. Pooled connections are
+// shared and stay in the pool, so for them this only evicts a connection that
+// has died. A connection the pool does not know is adopted while there is
+// room and closed otherwise, so the pool never grows beyond its size.
 func (ap *amqpProvider) ReleaseConnectionToPool(conn interface{}) error {
 	amqpConnection, ok := conn.(*amqp.Connection)
 	if !ok || amqpConnection == nil {
@@ -468,10 +500,7 @@ func (ap *amqpProvider) ReleaseConnectionToPool(conn interface{}) error {
 	}
 
 	if amqpConnection.IsClosed() {
-		// Nothing to recycle. A replacement is dialled on demand by
-		// GetConnectionFromPool; the old code created one here and then
-		// registered the close-watcher on the *dead* connection, so the
-		// replacement was never monitored.
+		ap.removeConnection(amqpConnection)
 		return nil
 	}
 
@@ -481,8 +510,12 @@ func (ap *amqpProvider) ReleaseConnectionToPool(conn interface{}) error {
 		_ = amqpConnection.Close()
 		return nil
 	}
-	// Bound the pool: releases used to append unconditionally, so a busy
-	// publisher grew the pool without limit.
+	for _, c := range ap.ConnectionPool {
+		if c == amqpConnection {
+			ap.connectionsMutex.Unlock()
+			return nil
+		}
+	}
 	if len(ap.ConnectionPool) >= ap.poolSize() {
 		ap.connectionsMutex.Unlock()
 		_ = amqpConnection.Close()
@@ -494,43 +527,116 @@ func (ap *amqpProvider) ReleaseConnectionToPool(conn interface{}) error {
 	return nil
 }
 
-// GetConnectionFromPool returns a valid AMQP connection from the pool.
-// It does NOT append it back (ReleaseConnectionToPool will handle that).
+// pruneLocked drops dead connections from the pool. Callers hold the lock.
+func (ap *amqpProvider) pruneLocked() {
+	live := ap.ConnectionPool[:0]
+	for _, c := range ap.ConnectionPool {
+		if c != nil && !c.IsClosed() {
+			live = append(live, c)
+		}
+	}
+	for i := len(live); i < len(ap.ConnectionPool); i++ {
+		ap.ConnectionPool[i] = nil
+	}
+	ap.ConnectionPool = live
+}
+
+// pickLocked returns the next pooled connection round-robin. Callers hold the
+// lock and have checked the pool is not empty.
+func (ap *amqpProvider) pickLocked() *amqp.Connection {
+	ap.next = (ap.next + 1) % len(ap.ConnectionPool)
+	return ap.ConnectionPool[ap.next]
+}
+
+// GetConnectionFromPool returns a live, shared AMQP connection. The pool is
+// filled lazily up to its size; past that, callers share the connections it
+// has. Publishers open their own channel on it and must not close it.
+//
+// Handing connections out exclusively (the previous behaviour) meant every
+// concurrent publish beyond the pool size dialled, used and closed a brand new
+// connection: 500 concurrent publishes opened 87 connections.
 func (ap *amqpProvider) GetConnectionFromPool() (interface{}, error) {
 	ap.connectionsMutex.Lock()
-	if ap.closed {
-		ap.connectionsMutex.Unlock()
-		return nil, appErrors.ErrConnectionPoolClosed
-	}
+	for {
+		if ap.closed {
+			ap.connectionsMutex.Unlock()
+			return nil, appErrors.ErrConnectionPoolClosed
+		}
+		ap.pruneLocked()
 
-	// Pop the first healthy connection, dropping any that died while idle.
-	for len(ap.ConnectionPool) > 0 {
-		conn := ap.ConnectionPool[0]
-		ap.ConnectionPool = ap.ConnectionPool[1:]
-
-		if conn != nil && !conn.IsClosed() {
+		size := ap.poolSize()
+		if len(ap.ConnectionPool) >= size || (len(ap.ConnectionPool) > 0 && len(ap.ConnectionPool)+ap.dialing >= size) {
+			conn := ap.pickLocked()
 			ap.connectionsMutex.Unlock()
 			return conn, nil
 		}
+		if len(ap.ConnectionPool)+ap.dialing < size {
+			break
+		}
+		// Empty pool and every slot is already being dialled: wait for one
+		// of those dials instead of opening yet another connection.
+		ap.cond().Wait()
 	}
+	ap.dialing++
 	ap.connectionsMutex.Unlock()
 
-	// Pool is empty (first use, or the broker went away). Dial outside the lock
-	// so a slow or failing dial does not block every other caller.
-	newConn, err := ap.CreateConnection()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create AMQP connection: %w", err)
-	}
+	// Dial outside the lock so a slow or failing dial does not block callers
+	// that can use an existing connection.
+	newConn, err := ap.dialConnection()
 
 	ap.connectionsMutex.Lock()
-	closedNow := ap.closed
-	ap.connectionsMutex.Unlock()
-	if closedNow {
+	ap.dialing--
+	ap.cond().Broadcast()
+	if err != nil {
+		ap.pruneLocked()
+		if len(ap.ConnectionPool) > 0 {
+			// Another dial succeeded meanwhile; use that one.
+			conn := ap.pickLocked()
+			ap.connectionsMutex.Unlock()
+			return conn, nil
+		}
+		ap.connectionsMutex.Unlock()
+		return nil, fmt.Errorf("failed to create AMQP connection: %w", err)
+	}
+	if ap.closed {
+		ap.connectionsMutex.Unlock()
 		_ = newConn.Close()
 		return nil, appErrors.ErrConnectionPoolClosed
 	}
+	ap.ConnectionPool = append(ap.ConnectionPool, newConn)
+	ap.connectionsMutex.Unlock()
 
 	ap.watchConnection(newConn)
-	// DO NOT append here — ReleaseConnectionToPool will manage that
 	return newConn, nil
+}
+
+// GetConsumerConnection dials a connection that belongs to a single consumer.
+// The caller closes it when the consumer exits; CloseConnection closes it too.
+func (ap *amqpProvider) GetConsumerConnection() (*amqp.Connection, error) {
+	ap.connectionsMutex.Lock()
+	closed := ap.closed
+	ap.connectionsMutex.Unlock()
+	if closed {
+		return nil, appErrors.ErrConnectionPoolClosed
+	}
+
+	conn, err := ap.dialConnection()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create AMQP consumer connection: %w", err)
+	}
+
+	ap.connectionsMutex.Lock()
+	if ap.closed {
+		ap.connectionsMutex.Unlock()
+		_ = conn.Close()
+		return nil, appErrors.ErrConnectionPoolClosed
+	}
+	if ap.dedicated == nil {
+		ap.dedicated = make(map[*amqp.Connection]struct{})
+	}
+	ap.dedicated[conn] = struct{}{}
+	ap.connectionsMutex.Unlock()
+
+	ap.watchConnection(conn)
+	return conn, nil
 }

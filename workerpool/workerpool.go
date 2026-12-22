@@ -53,7 +53,19 @@ type WorkerPool struct {
 	stopChan     chan struct{}
 	stopOnce     sync.Once
 	consumerDone chan struct{}
+	// stopped is set once Stop has run; a stopped pool cannot be restarted.
+	stopped atomic.Bool
+
+	// consumerCtx is cancelled by Stop. It reaches a consumer even when Stop
+	// runs while the supervisor is between two StartConsumer calls, where
+	// StopConsumer finds nothing to stop.
+	ctxMu          sync.Mutex
+	consumerCtx    context.Context
+	cancelConsumer context.CancelFunc
 }
+
+// ErrPoolStopped is returned by Start on a pool that has already been stopped.
+var ErrPoolStopped = errors.New("worker pool has been stopped and cannot be restarted")
 
 // globalFactory defined just for unit test cases
 var (
@@ -194,9 +206,18 @@ func validateContextType(ctx interface{}) error {
 // implementation called os.Exit(0) from a background goroutine, which killed
 // the caller's application during an ordinary shutdown.
 func (wp *WorkerPool) Start() error {
+	if wp.stopped.Load() {
+		// Restarting used to run the supervisor a second time and panic on
+		// closing consumerDone twice.
+		return ErrPoolStopped
+	}
 	if !wp.started.CompareAndSwap(false, true) {
 		return nil
 	}
+
+	wp.ctxMu.Lock()
+	wp.consumerCtx, wp.cancelConsumer = context.WithCancel(context.Background())
+	wp.ctxMu.Unlock()
 
 	logger.ApplicationLogger.Info("worker pool called")
 
@@ -236,7 +257,7 @@ func (wp *WorkerPool) superviseConsumer() {
 			return
 		}
 
-		err := wp.broker.StartConsumer(context.Background(), wp.workerGroup)
+		err := wp.broker.StartConsumer(wp.getConsumerCtx(), wp.workerGroup)
 		if err != nil {
 			logger.ApplicationLogger.Error("consumer exited:", err)
 		}
@@ -262,6 +283,15 @@ func (wp *WorkerPool) superviseConsumer() {
 			delay = reconnectMaxDelay
 		}
 	}
+}
+
+func (wp *WorkerPool) getConsumerCtx() context.Context {
+	wp.ctxMu.Lock()
+	defer wp.ctxMu.Unlock()
+	if wp.consumerCtx == nil {
+		return context.Background()
+	}
+	return wp.consumerCtx
 }
 
 func (wp *WorkerPool) isStopping() bool {
@@ -322,12 +352,21 @@ func (wp *WorkerPool) Stop() {
 	}
 
 	wp.stopOnce.Do(func() {
+		wp.stopped.Store(true)
 		wp.started.Store(false)
 		close(wp.stopChan)
 
-		// Stop consuming first; this also waits for deliveries already taken
-		// off the socket to be handed to the worker group.
+		// Stop consuming first. This is graceful: new deliveries stop and the
+		// tasks already running are acknowledged before the channel closes.
 		wp.broker.StopConsumer()
+
+		// Backstop for a consumer the supervisor started after StopConsumer
+		// looked: a cancelled context stops it just as gracefully.
+		wp.ctxMu.Lock()
+		if wp.cancelConsumer != nil {
+			wp.cancelConsumer()
+		}
+		wp.ctxMu.Unlock()
 
 		// Let the supervisor goroutine finish before tearing down workers.
 		select {

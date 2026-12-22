@@ -1,6 +1,7 @@
 package workergroup
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -334,3 +335,68 @@ func TestStopWaitsForInFlightJob(t *testing.T) {
 		t.Fatal("Stop did not return after the in-flight job finished")
 	}
 }
+
+// TestFreeWorkerTakesJobBehindSlowTask: with one worker stuck on a slow job, a
+// second job must go to the idle worker. Round-robin per-worker channels made
+// it wait behind the slow one.
+func TestFreeWorkerTakesJobBehindSlowTask(t *testing.T) {
+	release := make(chan struct{})
+	var fastDone atomic.Bool
+	reg := &funcRegistrar{fn: func(job interface{}) error {
+		if job == "slow" {
+			<-release
+			return nil
+		}
+		fastDone.Store(true)
+		return nil
+	}}
+	group := NewWorkerGroup(2, reg, "test")
+	group.Start()
+	defer func() { close(release); group.Stop() }()
+
+	group.AssignJob("slow")
+	group.AssignJob("fast-1")
+	done := make(chan struct{})
+	go func() { group.AssignJob("fast-2"); close(done) }()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a job waited behind a slow task while another worker was idle")
+	}
+	assert.Eventually(t, fastDone.Load, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestAssignJobContextGivesUpWhenCancelled(t *testing.T) {
+	release := make(chan struct{})
+	reg := &funcRegistrar{fn: func(interface{}) error { <-release; return nil }}
+	group := NewWorkerGroup(1, reg, "test")
+	group.Start()
+	defer func() { close(release); group.Stop() }()
+
+	require.True(t, group.AssignJobContext(context.Background(), "busy"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	assert.False(t, group.AssignJobContext(ctx, "waiting"), "must give up once ctx is done")
+}
+
+func TestAssignJobContextAfterStop(t *testing.T) {
+	group := NewWorkerGroup(1, &funcRegistrar{fn: func(interface{}) error { return nil }}, "test")
+	group.Start()
+	group.Stop()
+
+	assert.False(t, group.AssignJobContext(context.Background(), "late"))
+}
+
+func TestGetConcurrency(t *testing.T) {
+	assert.Equal(t, uint(4), NewWorkerGroup(4, nil, "n").GetConcurrency())
+	assert.Equal(t, uint(1), NewWorkerGroup(0, nil, "n").GetConcurrency())
+}
+
+type funcRegistrar struct {
+	task.TaskRegistrarInterface
+	fn func(interface{}) error
+}
+
+func (f *funcRegistrar) Processor(job interface{}) error { return f.fn(job) }

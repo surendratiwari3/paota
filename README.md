@@ -216,17 +216,57 @@ concurrent processing and no message loss across a broker restart. It is behind
 the `integration` build tag, so `go test ./...` stays hermetic.
 
 ```bash
-docker run -d --name paota-rabbitmq -p 5672:5672 rabbitmq:3.13-management
+docker run -d --name paota-rabbitmq -p 5672:5672 -e RABBITMQ_ERLANG_COOKIE=paota-test rabbitmq:3.13-management
 ```
 
+`RABBITMQ_ERLANG_COOKIE` works around Docker Desktop setups where RabbitMQ
+cannot read its generated cookie (`.erlang.cookie: eacces`) and exits at boot.
+
 ```bash
-PAOTA_TEST_RABBITMQ_CONTAINER=paota-rabbitmq go test -tags=integration -timeout=30m ./integration/...
+PAOTA_TEST_RABBITMQ_CONTAINER=paota-rabbitmq go test -race -tags=integration -timeout=30m ./integration/...
 ```
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `PAOTA_TEST_AMQP_URL` | Broker to test against | `amqp://guest:guest@localhost:5672/` |
 | `PAOTA_TEST_RABBITMQ_CONTAINER` | Container name used to stop/restart the broker. The restart and outage tests are skipped when it is unset. | unset |
+
+## Delivery guarantees and runtime behaviour
+
+paota delivers **at least once**. A task can run twice if its worker loses the
+broker connection before it acknowledges, so tasks should be idempotent. Within
+that model:
+
+- **Graceful stop.** `Stop` (or SIGINT/SIGTERM) cancels the consumer, waits for
+  every task already handed to a worker to finish and be acknowledged, then
+  closes the channel. Prefetched messages that never reached a worker go back to
+  the queue. The wait is bounded by `MaxTaskExecutionDuration` plus three
+  publish-confirm timeouts plus 5 s.
+- **Stopped pools stay stopped.** `Start` on a stopped pool returns
+  `workerpool.ErrPoolStopped`; build a new pool instead.
+- **ETA.** A task with an ETA, published to the task queue (empty routing key,
+  the binding key or the queue name), waits in `DelayedQueue` and is
+  dead-lettered to the task queue when the ETA passes. An ETA on any other
+  routing key, or with no `DelayedQueue` configured, is ignored and the task is
+  delivered at once: a TTL there could only delete it. RabbitMQ expires messages
+  from the head of a queue only, so a long delay can hold up shorter ones behind
+  it in the delay queue.
+- **Tasks that cannot run** (unregistered name, or registered with a function
+  that is not `func(*schema.Signature) error`) are parked in `FailedQueue`
+  without their ETA, so they do not expire there. Without a `FailedQueue` they
+  are rejected. Messages that are empty or cannot be decoded are rejected.
+- **Execution timeout.** A task that outlives `MaxTaskExecutionDuration` is
+  retried (or parked once its retries are used up) and its message is
+  acknowledged. Go cannot stop the running goroutine, so it keeps running in
+  the background; keep tasks within the limit.
+- **Connections.** Publishers share up to `ConnectionPoolSize` connections,
+  opening a channel per publish. Each consumer has its own connection, because
+  RabbitMQ blocks publishing connections under flow control and a consumer on
+  one could then no longer acknowledge.
+- **Prefetch.** `PrefetchCount: 0` defaults to twice the worker count instead of
+  RabbitMQ's "unlimited".
+- **Dispatch.** A message goes to whichever worker is free; one slow task no
+  longer holds up messages queued behind it.
 
 ## Benchmarks
 
