@@ -137,7 +137,11 @@ func (topo testTopology) cleanup(t *testing.T) {
 	}
 	defer ch.Close()
 
-	for _, q := range []string{topo.TaskQueue, topo.DelayedQueue, topo.FailedQueue, topo.TimeoutQueue} {
+	queues := []string{topo.TaskQueue, topo.DelayedQueue, topo.FailedQueue, topo.TimeoutQueue}
+	for _, ms := range []int{2000} {
+		queues = append(queues, fmt.Sprintf("%s.%d", topo.DelayedQueue, ms))
+	}
+	for _, q := range queues {
 		if _, err := ch.QueueDelete(q, false, false, false); err != nil {
 			t.Logf("cleanup: delete queue %s: %v", q, err)
 			// A failed delete closes the channel, so open a fresh one.
