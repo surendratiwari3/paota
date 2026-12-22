@@ -183,16 +183,6 @@ func TestPublishDelayedMessageStillHasRoutingKey(t *testing.T) {
 	assert.NotEmpty(t, msg.Expiration, "a delayed message must carry a TTL")
 }
 
-func TestDelayBucketQueueMatchesRetryBackoff(t *testing.T) {
-	b, _ := testBroker(brokerConfig())
-
-	assert.Equal(t, "paota_task_delayed_queue.2000", b.delayBucketQueue(2000))
-	assert.Equal(t, "paota_task_delayed_queue.2000", b.delayBucketQueue(1980), "publish latency still belongs on the 2s queue")
-	assert.Equal(t, "", b.delayBucketQueue(60000), "a 60s ETA is not the retry interval")
-	assert.Equal(t, "", b.delayBucketQueue(1500), "a timeout-capped wait is not the retry interval")
-	assert.Equal(t, "", b.delayBucketQueue(5000), "a 5s ETA is not the retry interval")
-}
-
 func TestPublishSerialisesFullSignatureWhenNoRawArgs(t *testing.T) {
 	b, prov := testBroker(brokerConfig())
 
@@ -394,8 +384,8 @@ func TestPublishKeepsTTLOnExplicitDelayQueue(t *testing.T) {
 	require.NoError(t, b.Publish(context.Background(), &schema.Signature{Name: "t", RoutingKey: cfg.AMQP.DelayedQueue, ETA: &eta}))
 
 	key, msg := prov.lastPublish()
-	assert.Equal(t, cfg.AMQP.DelayedQueue+".2000", key)
-	assert.Empty(t, msg.Expiration, "the 2s bucket queue already has a queue TTL")
+	assert.Equal(t, cfg.AMQP.DelayedQueue, key)
+	assert.NotEmpty(t, msg.Expiration)
 }
 
 func TestPublishArbitraryETAUsesPerMessageTTL(t *testing.T) {

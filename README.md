@@ -251,13 +251,11 @@ that model:
   dead-lettered to the task queue when the ETA passes. An ETA on any other
   routing key, or with no `DelayedQueue` configured, is ignored and the task is
   delivered at once: a TTL there could only delete it. Failed tasks wait a
-  fixed 2 seconds in `DelayedQueue.2000`, whose queue TTL is 2 seconds, and
-  are then dead-lettered to the task queue. Other delays still share
-  `DelayedQueue` with a per-message TTL; RabbitMQ expires messages from the
-  head of a queue only, so a long delay can hold up shorter ones behind it
-  there. A retry whose start timeout (`TaskTimeOut`) would expire during the
-  2 second wait is delayed only until that deadline, then moved to
-  `TimeoutQueue`.
+  fixed 2 seconds in `DelayedQueue` with a per-message TTL, and are then
+  dead-lettered to the task queue. RabbitMQ expires messages from the head of
+  a queue only, so a long delay can hold up shorter ones behind it. A retry
+  whose start timeout (`TaskTimeOut`) would expire during the 2 second wait
+  is delayed only until that deadline, then moved to `TimeoutQueue`.
 - **Tasks that cannot run** (unregistered name, or registered with a function
   that is not `func(*schema.Signature) error`) are parked in `FailedQueue`
   without their ETA, so they do not expire there. Without a `FailedQueue` they

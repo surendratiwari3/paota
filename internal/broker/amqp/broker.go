@@ -221,19 +221,20 @@ func (b *AMQPBroker) Publish(ctx context.Context, signature *schema.Signature) e
 	routingKey := signature.RoutingKey
 	delayMs := b.getTaskTTL(signature)
 	switch {
-	case delayMs > 0 && b.getDelayedQueue() != "" && (b.isDelayedQueueRoute(routingKey) || b.isDelayBucketRoute(routingKey) || b.isTaskQueueRoute(routingKey)):
+	case delayMs > 0 && b.getDelayedQueue() != "" && (b.isDelayedQueueRoute(routingKey) || b.isTaskQueueRoute(routingKey)):
 		// The delay queue dead-letters into the task queue once the TTL
 		// expires. A TTL on the task queue itself does nothing for a
 		// message that is consumed at once, and drops it (the task queue
 		// has no dead-letter exchange) when nobody is consuming.
-		routingKey = b.routeDelayedMessage(delayMs, &amqpPublishMessage)
+		routingKey = b.getDelayedQueue()
+		amqpPublishMessage.Expiration = fmt.Sprint(delayMs)
 	case delayMs > 0:
 		// Any other queue (failed, timeout, another service's) has no
 		// way to release a delayed message, so a TTL would only ever
 		// delete it. Deliver it now instead.
 		logger.ApplicationLogger.Warnf("task %s has an ETA but routing key %q cannot delay it; publishing without delay",
 			signature.UUID, routingKey)
-	case b.isDelayedQueueRoute(routingKey) || b.isDelayBucketRoute(routingKey):
+	case b.isDelayedQueueRoute(routingKey):
 		// A delay queue has no consumer. Without a TTL the message would
 		// sit there forever, so an already-due task goes to the task queue.
 		routingKey = b.getRoutingKey()
@@ -242,36 +243,9 @@ func (b *AMQPBroker) Publish(ctx context.Context, signature *schema.Signature) e
 	return b.amqpProvider.AmqpPublishWithConfirm(ctx, routingKey, amqpPublishMessage, b.getExchangeName())
 }
 
-// routeDelayedMessage picks the queue that will hold a delayed task. The
-// fixed 2 s retry lands on a queue whose TTL is 2 s, so every retry leaves
-// the delay queue on that interval. Other delays keep the original
-// per-message TTL queue.
-func (b *AMQPBroker) routeDelayedMessage(delayMs int64, msg *amqp.Publishing) string {
-	if bucket := b.delayBucketQueue(delayMs); bucket != "" {
-		return bucket
-	}
-	msg.Expiration = fmt.Sprint(delayMs)
-	return b.getDelayedQueue()
-}
-
 // isDelayedQueueRoute reports whether routingKey addresses the delay queue.
 func (b *AMQPBroker) isDelayedQueueRoute(routingKey string) bool {
 	return b.getDelayedQueue() != "" && routingKey == b.getDelayedQueue()
-}
-
-// isDelayBucketRoute reports whether routingKey addresses one of the
-// fixed-TTL retry delay queues.
-func (b *AMQPBroker) isDelayBucketRoute(routingKey string) bool {
-	dq := b.getDelayedQueue()
-	if dq == "" {
-		return false
-	}
-	for _, ttlMs := range delayBucketTTLsMs {
-		if routingKey == delayBucketQueueName(dq, ttlMs) {
-			return true
-		}
-	}
-	return false
 }
 
 // isTaskQueueRoute reports whether routingKey addresses this broker's task
@@ -386,9 +360,6 @@ func (b *AMQPBroker) setupExchangeQueueBinding() error {
 	if err != nil {
 		return err
 	}
-	if err = b.declareDelayBucketQueues(channel); err != nil {
-		return err
-	}
 	// Bind the queue to the exchange
 	err = b.amqpProvider.QueueExchangeBind(channel, b.getTaskQueue(), b.config.AMQP.BindingKey, b.config.AMQP.Exchange)
 	if err != nil {
@@ -408,9 +379,6 @@ func (b *AMQPBroker) setupExchangeQueueBinding() error {
 
 	err = b.amqpProvider.QueueExchangeBind(channel, b.getDelayedQueue(), b.getDelayedQueue(), b.getDelayedQueueDLX())
 	if err != nil {
-		return err
-	}
-	if err = b.bindDelayBucketQueues(channel); err != nil {
 		return err
 	}
 
@@ -724,64 +692,4 @@ func (b *AMQPBroker) getTaskTTL(task *schema.Signature) int64 {
 	}
 
 	return 0
-}
-
-// delayBucketTTLsMs is the fixed retry wait that gets a dedicated delay queue.
-// The queue has a matching x-message-ttl, so every retry expires after 2 s
-// and moves to the task queue. Keep this in sync with retryInterval in the
-// task registrar.
-var delayBucketTTLsMs = []int64{2000}
-
-// delayBucketSlackMs is how far below a bucket TTL a computed delay may land
-// and still use that bucket. Publish happens a few milliseconds after the ETA
-// is chosen, so a 2 s retry often arrives as 1990 ms.
-const delayBucketSlackMs int64 = 200
-
-func delayBucketQueueName(delayedQueue string, ttlMs int64) string {
-	return fmt.Sprintf("%s.%d", delayedQueue, ttlMs)
-}
-
-func (b *AMQPBroker) delayBucketQueue(delayMs int64) string {
-	dq := b.getDelayedQueue()
-	if dq == "" || delayMs <= 0 {
-		return ""
-	}
-	for _, ttlMs := range delayBucketTTLsMs {
-		if delayMs <= ttlMs && ttlMs-delayMs <= delayBucketSlackMs {
-			return delayBucketQueueName(dq, ttlMs)
-		}
-	}
-	return ""
-}
-
-func (b *AMQPBroker) declareDelayBucketQueues(channel *amqp.Channel) error {
-	dq := b.getDelayedQueue()
-	if dq == "" {
-		return nil
-	}
-	for _, ttlMs := range delayBucketTTLsMs {
-		args := amqp.Table{
-			"x-dead-letter-exchange":    b.getDelayedQueueDLX(),
-			"x-dead-letter-routing-key": b.getRoutingKey(),
-			"x-message-ttl":             int32(ttlMs),
-		}
-		if err := b.amqpProvider.DeclareQueue(channel, delayBucketQueueName(dq, ttlMs), args); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (b *AMQPBroker) bindDelayBucketQueues(channel *amqp.Channel) error {
-	dq := b.getDelayedQueue()
-	if dq == "" {
-		return nil
-	}
-	for _, ttlMs := range delayBucketTTLsMs {
-		name := delayBucketQueueName(dq, ttlMs)
-		if err := b.amqpProvider.QueueExchangeBind(channel, name, name, b.getDelayedQueueDLX()); err != nil {
-			return err
-		}
-	}
-	return nil
 }
